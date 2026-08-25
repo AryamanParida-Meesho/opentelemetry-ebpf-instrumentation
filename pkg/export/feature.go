@@ -70,6 +70,10 @@ const (
 	FeatureEBPF
 	FeatureConnectionInfo
 	FeatureStatsTCPResets
+	// FeatureAPIDependency emits api_dependency_total{entry_api,dst_api,...}:
+	// per-request join of a service's egress client spans to their entry
+	// (server/consumer) span, aggregated at the edge. Meesho fork (P5).
+	FeatureAPIDependency
 	// FeatureAll preserves the legacy all-features behavior while keeping the Config v2-only
 	// features opt-in.
 	FeatureAll = Features(^uint(0)) &^ (FeatureConnectionInfo | FeatureStatsTCPResets)
@@ -112,6 +116,7 @@ var FeatureMapper = map[string]Features{
 	"application_span_sizes":           FeatureSpanSizes,
 	"application_service_graph":        FeatureGraph,
 	"application_runtime":              FeatureApplicationRuntime,
+	"application_api_dependency":       FeatureAPIDependency,
 	"ebpf":                             FeatureEBPF,
 	"all":                              FeatureAll,
 	"*":                                FeatureAll,
@@ -414,6 +419,10 @@ func (f Features) ConnectionInfo() bool {
 // ServiceTopology reports whether service-graph or connection-info metrics are enabled.
 func (f Features) ServiceTopology() bool {
 	return f.ServiceGraph() || f.ConnectionInfo()
+}
+
+func (f Features) APIDependency() bool {
+	return f.any(FeatureAPIDependency)
 }
 
 func (f Features) AppRuntime() bool {
