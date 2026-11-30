@@ -760,6 +760,10 @@ static __always_inline void record_traceresponse_alias(http_info_t *info,
 static __always_inline void scan_response_traceresponse(const call_protocol_args_t *args,
                                                         http_info_t *info,
                                                         bool use_bpf_loop) {
+    bpf_d_printk("tr-scan enter en=%d loop=%d type=%d",
+                 g_bpf_traceresponse_enabled,
+                 use_bpf_loop,
+                 info->type);
     if (!g_bpf_traceresponse_enabled || !use_bpf_loop) {
         return;
     }
