@@ -157,15 +157,16 @@ func (a *apiDepTracker) flushEntry(span *request.Span) {
 	entry := span.TraceName()
 	// Remember the entry so egress spans delivered after it still join
 	// (bounded: same cap and FIFO eviction scheme as pending traces).
-	if _, known := a.entries[span.TraceID]; !known {
-		if len(a.entriesFifo) >= apiDepMaxPendingTraces {
-			oldest := a.entriesFifo[0]
-			a.entriesFifo = a.entriesFifo[1:]
-			delete(a.entries, oldest)
+	a.rememberEntryLocked(span.TraceID, entry)
+	// Alias patch: the app echoed its own trace id for this request, so its
+	// egress calls may carry either id — join under both.
+	var pAlias *apiDepPending
+	if span.AliasTraceID.IsValid() {
+		a.rememberEntryLocked(span.AliasTraceID, entry)
+		if pAlias = a.pending[span.AliasTraceID]; pAlias != nil {
+			delete(a.pending, span.AliasTraceID)
 		}
-		a.entriesFifo = append(a.entriesFifo, span.TraceID)
 	}
-	a.entries[span.TraceID] = entry
 	p := a.pending[span.TraceID]
 	if p != nil {
 		delete(a.pending, span.TraceID)
@@ -182,12 +183,30 @@ func (a *apiDepTracker) flushEntry(span *request.Span) {
 		}
 	}
 	a.mu.Unlock()
-	if p == nil || len(p.calls) == 0 {
-		return
+	if p != nil {
+		for _, c := range p.calls {
+			a.recordPair(entry, c, cluster)
+		}
 	}
-	for _, c := range p.calls {
-		a.recordPair(entry, c, cluster)
+	if pAlias != nil {
+		for _, c := range pAlias.calls {
+			a.recordPair(entry, c, cluster)
+		}
 	}
+}
+
+// rememberEntryLocked records a flushed entry under the given trace id so
+// late-delivered egress spans still join. Callers hold a.mu.
+func (a *apiDepTracker) rememberEntryLocked(id trace2.TraceID, entry string) {
+	if _, known := a.entries[id]; !known {
+		if len(a.entriesFifo) >= apiDepMaxPendingTraces {
+			oldest := a.entriesFifo[0]
+			a.entriesFifo = a.entriesFifo[1:]
+			delete(a.entries, oldest)
+		}
+		a.entriesFifo = append(a.entriesFifo, id)
+	}
+	a.entries[id] = entry
 }
 
 func (a *apiDepTracker) recordPair(entry string, c apiDepCall, cluster string) {

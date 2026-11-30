@@ -198,6 +198,7 @@ func httpRequestResponseToSpan(parseCtx *EBPFParseContext, event *BPFHTTPInfo, r
 		TraceID:           event.Tp.TraceId,
 		SpanID:            event.Tp.SpanId,
 		ParentSpanID:      event.Tp.ParentId,
+		AliasTraceID:      event.AliasTraceId,
 		ParentConditional: event.ParentStatus == parentStatusConditional,
 		TraceFlags:        event.Tp.Flags,
 		Pid: request.PidInfo{

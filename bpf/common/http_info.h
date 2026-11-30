@@ -71,6 +71,10 @@ typedef struct http_info {
     u32 lb_req_bytes;
     u32 lb_res_bytes;
     u16 status;
+    // Meesho fork (alias patch): trace id the app's own instrumentation echoed
+    // in a traceresponse response header, when it differs from tp.trace_id.
+    // The span keeps its own trace; userspace joins under both ids.
+    unsigned char alias_trace_id[TRACE_ID_SIZE_BYTES];
     unsigned char buf[FULL_BUF_SIZE];
     u8 has_large_buffers;
     u8 direction;

@@ -737,59 +737,22 @@ static __always_inline void inherit_http1_server_traceparent(const call_protocol
     set_http1_connection_trace(args, info, TRACE_TYPE_SERVER);
 }
 
-// Meesho fork (alias patch): adopt the trace id the app's own instrumentation
-// echoed in a traceresponse response header. Only the trace id and the parent
-// (the app's server span id) are taken; our span id and flags stay ours. When
-// the inbound request already carried the same trace id this is a no-op.
-static __always_inline void adopt_traceresponse(const call_protocol_args_t *args,
-                                                http_info_t *info,
-                                                const unsigned char *header) {
+// Meesho fork (alias patch): record the trace id the app's own
+// instrumentation echoed in a traceresponse response header. The span keeps
+// its own trace id — calls made during the request already inherited it —
+// and userspace joins the entry under both ids. No stores are rewritten.
+static __always_inline void record_traceresponse_alias(http_info_t *info,
+                                                       const unsigned char *header) {
     const unsigned char *val = header + k_tr_name_len;
 
-    unsigned char new_trace_id[TRACE_ID_SIZE_BYTES];
-    decode_hex(new_trace_id, (unsigned char *)val + 3, TRACE_ID_CHAR_LEN);
-    if (bpf_memcmp(new_trace_id, info->tp.trace_id, TRACE_ID_SIZE_BYTES) == 0) {
+    unsigned char alias[TRACE_ID_SIZE_BYTES];
+    decode_hex(alias, (unsigned char *)val + 3, TRACE_ID_CHAR_LEN);
+    if (bpf_memcmp(alias, info->tp.trace_id, TRACE_ID_SIZE_BYTES) == 0) {
         return;
     }
 
-    unsigned char previous_trace_id[TRACE_ID_SIZE_BYTES];
-    __builtin_memcpy(previous_trace_id, info->tp.trace_id, sizeof(previous_trace_id));
-    unsigned char previous_span_id[SPAN_ID_SIZE_BYTES];
-    __builtin_memcpy(previous_span_id, info->tp.span_id, sizeof(previous_span_id));
-
-    trace_key_t owner_key = {};
-    tp_info_pid_t *owner = http_server_thread_trace(info, &owner_key);
-    tp_info_pid_t *aux = http1_server_aux_trace(args, info);
-    tp_info_t *goroutine_tp = http1_server_goroutine_trace(args, info);
-
-    __builtin_memcpy(info->tp.trace_id, new_trace_id, sizeof(info->tp.trace_id));
-    decode_hex(
-        info->tp.parent_id, (unsigned char *)val + 3 + TRACE_ID_CHAR_LEN + 1, SPAN_ID_CHAR_LEN);
-
-    bpf_d_printk("server adopts traceresponse, owner=%d, aux=%d, goroutine=%d",
-                 owner != NULL,
-                 aux != NULL,
-                 goroutine_tp != NULL);
-
-    if (owner) {
-        owner->tp = info->tp;
-    }
-
-    if (aux) {
-        aux->tp = info->tp;
-    }
-
-    if (goroutine_tp) {
-        *goroutine_tp = info->tp;
-    }
-
-    if (http_server_index_enabled()) {
-        unindex_http_server_trace_id(args->pid_conn.pid, previous_trace_id, info->tp.span_id);
-        index_http_server_trace(&args->pid_conn, info);
-    }
-
-    set_http1_connection_trace(args, info, TRACE_TYPE_SERVER);
-    http_rekey_request_large_buffer(info, args->direction, previous_trace_id, previous_span_id);
+    __builtin_memcpy(info->alias_trace_id, alias, sizeof(info->alias_trace_id));
+    bpf_d_printk("server records traceresponse alias");
 }
 
 // Scans a server response's first buffer for an app-echoed traceresponse
@@ -817,7 +780,7 @@ static __always_inline void scan_response_traceresponse(const call_protocol_args
 
     const unsigned char *res = bpf_strstr_traceresponse_loop(buf, buf_len);
     if (res) {
-        adopt_traceresponse(args, info, res);
+        record_traceresponse_alias(info, res);
     }
 }
 
