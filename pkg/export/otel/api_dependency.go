@@ -31,6 +31,7 @@ import (
 	instrument "go.opentelemetry.io/obi/pkg/export/otel/metric/api/metric"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
+	attr "go.opentelemetry.io/obi/pkg/export/attributes/names"
 )
 
 const (
@@ -67,6 +68,11 @@ type apiDepTracker struct {
 	pending map[trace2.TraceID]*apiDepPending
 	fifo    []trace2.TraceID // insertion order for capped eviction
 	pairs   map[[2]string]struct{}
+
+	// cluster is the k8s cluster name, captured once from the first span's
+	// service metadata and emitted as a datapoint attribute so it survives
+	// Prometheus remote-write (resource attributes do not).
+	cluster string
 }
 
 func newAPIDepTracker(ctx context.Context, counter, overflow instrument.Int64Counter) *apiDepTracker {
@@ -102,6 +108,9 @@ func (a *apiDepTracker) addEgress(span *request.Span) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.cluster == "" {
+		a.cluster = span.Service.Metadata[attr.K8sClusterName]
+	}
 	p := a.pending[span.TraceID]
 	if p == nil {
 		if len(a.fifo) >= apiDepMaxPendingTraces {
@@ -121,6 +130,10 @@ func (a *apiDepTracker) addEgress(span *request.Span) {
 
 func (a *apiDepTracker) flushEntry(span *request.Span) {
 	a.mu.Lock()
+	if a.cluster == "" {
+		a.cluster = span.Service.Metadata[attr.K8sClusterName]
+	}
+	cluster := a.cluster
 	p := a.pending[span.TraceID]
 	if p != nil {
 		delete(a.pending, span.TraceID)
@@ -142,11 +155,11 @@ func (a *apiDepTracker) flushEntry(span *request.Span) {
 	}
 	entry := span.TraceName()
 	for _, c := range p.calls {
-		a.recordPair(entry, c)
+		a.recordPair(entry, c, cluster)
 	}
 }
 
-func (a *apiDepTracker) recordPair(entry string, c apiDepCall) {
+func (a *apiDepTracker) recordPair(entry string, c apiDepCall, cluster string) {
 	key := [2]string{entry, c.dstAPI}
 	a.mu.Lock()
 	_, known := a.pairs[key]
@@ -163,10 +176,14 @@ func (a *apiDepTracker) recordPair(entry string, c apiDepCall) {
 	if c.parented {
 		parented = "w3c"
 	}
-	a.counter.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(
+	attrs := []attribute.KeyValue{
 		attribute.String("entry_api", entry),
 		attribute.String("dst_api", c.dstAPI),
 		attribute.String("server_address", c.serverAddr),
 		attribute.String("parented", parented),
-	)))
+	}
+	if cluster != "" {
+		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
+	}
+	a.counter.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
 }
