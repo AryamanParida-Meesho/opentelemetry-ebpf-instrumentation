@@ -100,7 +100,13 @@ type Decoder struct {
 
 	firstField       bool // processing the first field of the header block
 	tableSizeUpdates uint8
-	failedToIndex    bool
+
+	// partial is set once part of this direction's header stream went unobserved.
+	// The dynamic table then holds only the entries inserted since, which are
+	// exactly the peer's newest ones, so references to them still resolve; older
+	// entries are unknown and resolve to <BAD INDEX>. It clears once the tracked
+	// entries fill the table, as no unknown entry can remain beside them.
+	partial bool
 }
 
 // NewDecoder returns a new decoder with the provided maximum dynamic
@@ -109,9 +115,8 @@ type Decoder struct {
 func NewDecoder(maxDynamicTableSize uint32, emitFunc func(f HeaderField)) *Decoder {
 	d := &Decoder{
 		emit:          emitFunc,
-		emitEnabled:   true,
-		firstField:    true,
-		failedToIndex: false,
+		emitEnabled: true,
+		firstField:  true,
 	}
 	d.dynTab.table.init()
 	d.dynTab.allowedMaxSize = maxDynamicTableSize
@@ -176,6 +181,13 @@ type dynamicTable struct {
 func (dt *dynamicTable) setMaxSize(v uint32) {
 	dt.maxSize = v
 	dt.evict()
+}
+
+// reset drops every entry while keeping the size limits.
+func (dt *dynamicTable) reset() {
+	dt.table = headerFieldTable{}
+	dt.table.init()
+	dt.size = 0
 }
 
 func (dt *dynamicTable) add(f HeaderField) {
@@ -355,27 +367,49 @@ func (d *Decoder) parseFieldIndexed() error {
 	}
 	hf, ok := d.at(idx)
 	d.buf = buf
-	// One failed lookup means the dynamic table is out of sync with the peer's:
-	// from then on any dynamic resolution may name the wrong field, so emit
-	// <BAD INDEX> for all of them instead of a plausible-but-wrong header
-	if !ok || d.dynTableUnreliable(idx) {
-		d.failedToIndex = true
-		return d.callEmit(HeaderField{Name: "<BAD INDEX>", Value: ""})
+	if !ok {
+		d.lookupFailed()
+		return d.callEmit(HeaderField{Name: badIndexName})
+	}
+	if hf.Name == unknownName {
+		return d.callEmit(HeaderField{Name: badIndexName, Value: hf.Value})
 	}
 	return d.callEmit(HeaderField{Name: hf.Name, Value: hf.Value})
 }
 
-// dynTableUnreliable reports whether idx resolves through a dynamic table already
-// known to be out of sync with the peer's; static table entries stay valid
-func (d *Decoder) dynTableUnreliable(idx uint64) bool {
-	return d.failedToIndex && idx > uint64(staticTable.len())
-}
+const (
+	badIndexName = "<BAD INDEX>"
+	// unknownName marks a tracked entry whose name referenced an unknown entry.
+	// Real header names are never empty, and the empty name keeps the entry's
+	// size a lower bound, so the table never evicts an entry the peer still has.
+	unknownName = ""
+	// entryOverhead is the fixed per-entry size of RFC 7541 section 4.1.
+	entryOverhead = 32
+)
 
 // MarkUnreliable records that part of this direction's header stream was never
-// observed: the dynamic table may be out of sync with the peer's, so dynamic
-// resolutions must no longer be trusted.
+// observed. Every entry inserted before this point becomes unknown: the table
+// restarts empty and tracks only what is inserted from here on.
 func (d *Decoder) MarkUnreliable() {
-	d.failedToIndex = true
+	d.dynTab.reset()
+	d.partial = true
+}
+
+// lookupFailed handles a reference past the tracked table. While fully in sync
+// that means insertions were missed, so the table can no longer be trusted;
+// while partial it is just a reference to an entry from before the gap.
+func (d *Decoder) lookupFailed() {
+	if !d.partial {
+		d.MarkUnreliable()
+	}
+}
+
+// noteInsert leaves partial mode once the tracked entries leave no room for an
+// unknown one in the peer's table.
+func (d *Decoder) noteInsert() {
+	if d.partial && d.dynTab.size+entryOverhead > d.dynTab.maxSize {
+		d.partial = false
+	}
 }
 
 // (same invariants and behavior as parseHeaderFieldRepr)
@@ -391,12 +425,10 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 	var undecodedName undecodedString
 	if nameIdx > 0 {
 		ihf, ok := d.at(nameIdx)
-		if !ok || d.dynTableUnreliable(nameIdx) {
-			d.failedToIndex = true
-			hf.Name = "<BAD INDEX>"
-		} else {
-			hf.Name = ihf.Name
+		if !ok {
+			d.lookupFailed()
 		}
+		hf.Name = ihf.Name // unknownName when the lookup failed
 	} else {
 		undecodedName, buf, err = d.readString(buf)
 		if err != nil {
@@ -420,10 +452,16 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 		}
 	}
 	d.buf = buf
-	if it.indexed() && !d.failedToIndex {
+	if it.indexed() {
+		// an entry with an unknown name is still added: skipping it would shift
+		// every later index against the peer's table
 		d.dynTab.add(hf)
+		d.noteInsert()
 	}
 	hf.Sensitive = it.sensitive()
+	if hf.Name == unknownName {
+		hf.Name = badIndexName
+	}
 	return d.callEmit(hf)
 }
 

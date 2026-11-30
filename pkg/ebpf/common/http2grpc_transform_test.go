@@ -663,16 +663,16 @@ func TestDynamicTableUpdates(t *testing.T) {
 	assert.Equal(t, "POST", s.Method)
 	assert.Equal(t, "/pouteguide.RouteGuide/GetFeature", s.Path) // this value is the same I just changed the first character from r to p
 
-	// indexed version of newPathInput
-	// if we cached a new pair nextIndex + 128 is the high bit encoded next index which should be in the dynamic table
-	// however we mark the decoder as invalid and it shouldn't resolve to anything for :path
+	// indexed version of newPathInput: the unknown indices reset table tracking, and
+	// newPathInput's insertions came after that gap, so they are exactly the peer's
+	// newest entries — index 195 is newPathInput's :path and must resolve to it
 	indexedNewPath := []byte{0, 0, 8, 1, 4, 0, 0, 0, 3, 195, 194, 131, 134, 193, 192, 191, byte(nextIndex + 128), 0, 0, 4, 8, 0, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 5, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 84}
 
 	info = makeBPFHTTP2InfoNewRequest(indexedNewPath, rinput, 1024)
 	s, ignore, _ = http2FromBuffers(parseContext, &info)
 	assert.False(t, ignore)
 	assert.Equal(t, "POST", s.Method)
-	assert.Equal(t, "*", s.Path) // this value is the same I just changed the first character from r to p
+	assert.Equal(t, "/pouteguide.RouteGuide/GetFeature", s.Path)
 }
 
 func makeBPFHTTP2Info(buf, rbuf []byte, length int) BPFHTTP2Info {

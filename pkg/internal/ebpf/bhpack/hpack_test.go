@@ -236,22 +236,25 @@ func TestDecoderContainsLargeUnresolvedIndex(t *testing.T) {
 	fields, err := decoder.DecodeFull(encoded)
 	require.NoError(t, err)
 	require.Equal(t, []HeaderField{{Name: "<BAD INDEX>"}}, fields)
-	require.True(t, decoder.failedToIndex)
+	require.True(t, decoder.partial)
 	require.Empty(t, decoder.dynTab.table.ents)
 }
 
-func TestDecoderDoesNotIndexUnresolvedLiteralName(t *testing.T) {
+// A literal whose name references an unknown entry is still inserted (with an
+// unknown name), so later indices stay aligned with the peer's table.
+func TestDecoderIndexesUnresolvedLiteralNameAsUnknown(t *testing.T) {
 	decoder := NewDecoder(64, nil)
 
 	fields, err := decoder.DecodeFull([]byte{0x7e, 0x01, 'v'})
 	require.NoError(t, err)
 	require.Equal(t, []HeaderField{{Name: "<BAD INDEX>", Value: "v"}}, fields)
-	require.True(t, decoder.failedToIndex)
-	require.Empty(t, decoder.dynTab.table.ents)
+	require.Len(t, decoder.dynTab.table.ents, 1)
+	// a 64-byte table has no room for an unknown entry beside a 33-byte one
+	require.False(t, decoder.partial)
 
 	fields, err = decoder.DecodeFull([]byte{0xbe})
 	require.NoError(t, err)
-	require.Equal(t, []HeaderField{{Name: "<BAD INDEX>"}}, fields)
+	require.Equal(t, []HeaderField{{Name: "<BAD INDEX>", Value: "v"}}, fields)
 }
 
 func TestDecoderRejectsLateTableSizeUpdateWithEmptyTable(t *testing.T) {

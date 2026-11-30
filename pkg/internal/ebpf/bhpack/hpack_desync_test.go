@@ -21,31 +21,29 @@ func decodeAll(t *testing.T, d *Decoder, block []byte) []HeaderField {
 	return fields
 }
 
-// One failed index lookup must stop the decoder from trusting any later
-// dynamic-table resolution: a desynced table can name the wrong field.
-func TestDesyncFreezesDynamicTableLookups(t *testing.T) {
+func encodeFields(t *testing.T, enc *hpack.Encoder, buf *bytes.Buffer, fields ...hpack.HeaderField) []byte {
+	t.Helper()
+	buf.Reset()
+	for _, f := range fields {
+		require.NoError(t, enc.WriteField(f))
+	}
+	return append([]byte{}, buf.Bytes()...)
+}
+
+// A failed lookup while in sync means insertions were missed: every entry from
+// before it becomes unknown, so earlier dynamic references must not resolve.
+func TestDesyncForgetsEntriesFromBeforeIt(t *testing.T) {
 	var buf bytes.Buffer
 	enc := hpack.NewEncoder(&buf)
-
-	require.NoError(t, enc.WriteField(hpack.HeaderField{Name: "x-a", Value: "1"}))
-	require.NoError(t, enc.WriteField(hpack.HeaderField{Name: "x-b", Value: "2"}))
-	insertions := append([]byte{}, buf.Bytes()...)
-
-	buf.Reset()
-	require.NoError(t, enc.WriteField(hpack.HeaderField{Name: "x-a", Value: "1"}))
-	require.NoError(t, enc.WriteField(hpack.HeaderField{Name: "x-b", Value: "2"}))
-	indexedRefs := append([]byte{}, buf.Bytes()...)
+	xa := hpack.HeaderField{Name: "x-a", Value: "1"}
+	xb := hpack.HeaderField{Name: "x-b", Value: "2"}
+	insertions := encodeFields(t, enc, &buf, xa, xb)
+	indexedRefs := encodeFields(t, enc, &buf, xa, xb)
 
 	d := NewDecoder(4096, nil)
+	require.Equal(t, []HeaderField{{Name: "x-a", Value: "1"}, {Name: "x-b", Value: "2"}}, decodeAll(t, d, insertions))
 
-	fields := decodeAll(t, d, insertions)
-	require.Equal(t, []HeaderField{
-		{Name: "x-a", Value: "1"},
-		{Name: "x-b", Value: "2"},
-	}, fields)
-
-	// in-sync dynamic references resolve
-	fields = decodeAll(t, d, indexedRefs)
+	fields := decodeAll(t, d, indexedRefs)
 	require.Equal(t, "x-a", fields[0].Name)
 	require.Equal(t, "x-b", fields[1].Name)
 
@@ -53,7 +51,6 @@ func TestDesyncFreezesDynamicTableLookups(t *testing.T) {
 	fields = decodeAll(t, d, []byte{0x80 | 100})
 	require.Equal(t, "<BAD INDEX>", fields[0].Name)
 
-	// the same dynamic references that resolved before must now be distrusted
 	fields = decodeAll(t, d, indexedRefs)
 	assert.Equal(t, "<BAD INDEX>", fields[0].Name)
 	assert.Equal(t, "<BAD INDEX>", fields[1].Name)
@@ -64,27 +61,65 @@ func TestDesyncFreezesDynamicTableLookups(t *testing.T) {
 	assert.Equal(t, "GET", fields[0].Value)
 }
 
-// A miss on a literal field's name index is the same desync signal: it must set
-// the freeze and keep the poisoned entry out of the dynamic table.
-func TestLiteralNameIndexMissFreezesTable(t *testing.T) {
-	d := NewDecoder(4096, nil)
-
-	// literal with incremental indexing, name index 100 (6-bit prefix varint),
-	// value "v" — the name index cannot resolve
-	block := []byte{0x40 | 0x3f, 100 - 0x3f, 0x01, 'v'}
-	fields := decodeAll(t, d, block)
-	require.Equal(t, "<BAD INDEX>", fields[0].Name)
-	require.Equal(t, "v", fields[0].Value)
-
-	// insertions are frozen from here on, so this literal must not land in the
-	// table...
+// After a gap, entries the peer inserts from then on are tracked exactly:
+// references to them resolve while references to older entries do not.
+func TestPartialTableResolvesEntriesInsertedAfterGap(t *testing.T) {
 	var buf bytes.Buffer
 	enc := hpack.NewEncoder(&buf)
-	require.NoError(t, enc.WriteField(hpack.HeaderField{Name: "x-a", Value: "1"}))
-	fields = decodeAll(t, d, buf.Bytes())
-	require.Equal(t, "x-a", fields[0].Name)
+	path := hpack.HeaderField{Name: ":path", Value: "/work.Work/DoWork"}
+	old := hpack.HeaderField{Name: "user-agent", Value: "grpc-java-netty/1.60.0"}
 
-	// ...and the dynamic reference to it must be distrusted, not resolved
-	fields = decodeAll(t, d, []byte{0x80 | 62})
-	assert.Equal(t, "<BAD INDEX>", fields[0].Name)
+	// the peer inserts entries the decoder never sees (attach mid-connection)
+	encodeFields(t, enc, &buf, old)
+
+	d := NewDecoder(4096, nil)
+	d.MarkUnreliable()
+
+	// first observed block: :path inserted, user-agent referenced from before the gap
+	fields := decodeAll(t, d, encodeFields(t, enc, &buf, path, old))
+	require.Equal(t, HeaderField{Name: ":path", Value: "/work.Work/DoWork"}, fields[0])
+	require.Equal(t, "<BAD INDEX>", fields[1].Name)
+
+	// later block: both are now table references; :path resolves, user-agent does not
+	fields = decodeAll(t, d, encodeFields(t, enc, &buf, path, old))
+	assert.Equal(t, HeaderField{Name: ":path", Value: "/work.Work/DoWork"}, fields[0])
+	assert.Equal(t, "<BAD INDEX>", fields[1].Name)
+}
+
+// Per-call unique values (a traceparent per request) churn the table until the
+// entries from before the gap are evicted; the decoder is then fully in sync.
+func TestPartialTableRecoversFullSyncThroughChurn(t *testing.T) {
+	var buf bytes.Buffer
+	enc := hpack.NewEncoder(&buf)
+	path := hpack.HeaderField{Name: ":path", Value: "/work.Work/DoWork"}
+	encodeFields(t, enc, &buf, path) // inserted before the decoder attached
+
+	d := NewDecoder(4096, nil)
+	d.MarkUnreliable()
+
+	resolved := false
+	for i := 0; i < 200 && !resolved; i++ {
+		tp := hpack.HeaderField{Name: "traceparent", Value: tpValue(i)}
+		fields := decodeAll(t, d, encodeFields(t, enc, &buf, path, tp))
+		resolved = fields[0].Name == ":path"
+		require.Equal(t, tpValue(i), fields[1].Value, "a fresh literal value always decodes")
+	}
+	require.True(t, resolved, ":path must resolve once the churn re-inserts it")
+
+	for i := 200; i < 400; i++ {
+		tp := hpack.HeaderField{Name: "traceparent", Value: tpValue(i)}
+		fields := decodeAll(t, d, encodeFields(t, enc, &buf, path, tp))
+		require.Equal(t, HeaderField{Name: ":path", Value: "/work.Work/DoWork"}, fields[0])
+		require.Equal(t, HeaderField{Name: "traceparent", Value: tpValue(i)}, fields[1])
+	}
+	assert.False(t, d.partial, "tracked entries fill the table, so no unknown entry remains")
+}
+
+func tpValue(i int) string {
+	const hex = "0123456789abcdef"
+	b := []byte("00-00000000000000000000000000000000-0000000000000000-01")
+	for k := 0; k < 8; k++ {
+		b[3+k] = hex[(i>>(4*k))&0xf]
+	}
+	return string(b)
 }

@@ -111,7 +111,11 @@ typedef struct http2_grpc_request {
     int len;
     u32 stream_id;
     u8 hpack_flags;
-    u8 _pad1[3];
+    // generation of the connection's HPACK poisoning when this event was made:
+    // userspace restarts its table tracking when it changes
+    u8 req_hpack_gen;
+    u8 resp_hpack_gen;
+    u8 _pad1;
     // we need this to filter traces from unsolicited processes that share the executable
     // with other instrumented processes
     pid_info_t pid;

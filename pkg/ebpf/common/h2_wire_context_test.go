@@ -1,0 +1,173 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package ebpfcommon
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http2/hpack"
+
+	"go.opentelemetry.io/obi/pkg/appolly/app/request"
+)
+
+func w3c(i int) string {
+	return fmt.Sprintf("00-%032x-%016x-01", 0xabc000+i, 0xdef000+i)
+}
+
+func w3cTrace(i int) trace.TraceID {
+	c, ok := parseW3CValue(w3c(i))
+	if !ok {
+		panic("bad test value")
+	}
+	return c.traceID
+}
+
+var kernelTrace = trace.TraceID{0x99, 1, 2, 3}
+
+// an event the kernel produced without tying the call to a request in the
+// process: fresh trace, no parent (grpc-java writes from Netty threads)
+func kernelEvent(frame, response []byte, connID uint64, streamID uint32, eventType request.EventType, trustedNew bool) BPFHTTP2Info {
+	ev := h2Event(frame, response, connID, streamID)
+	if !trustedNew {
+		ev.HpackFlags = 0
+	}
+	ev.Type = uint8(eventType)
+	ev.Tp.TraceId = kernelTrace
+	ev.Tp.SpanId = [8]uint8{7}
+	return ev
+}
+
+// The decoder attaches mid-connection (beyla restarted under a live grpc-java
+// channel): every call's client span must still carry the app's traceparent,
+// and the method name must come back once traceparent churn re-inserts :path.
+func TestH2ClientSpanTakesAppTraceparentAfterMidConnectionAttach(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	// calls made before beyla attached: never observed
+	for i := 0; i < 3; i++ {
+		enc.frame(t, requestFields(pathA, w3c(i)))
+	}
+
+	resolvedAt := -1
+	for i := 3; i < 120; i++ {
+		ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(i))), nil, 77, uint32(2*i+1), request.EventTypeHTTPClient, false)
+		observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+		span := completeH2(t, parseContext, ev)
+
+		require.Equal(t, w3cTrace(i), span.TraceID, "call %d", i)
+		if span.Path == pathA && resolvedAt < 0 {
+			resolvedAt = i
+		}
+		if resolvedAt >= 0 {
+			require.Equal(t, pathA, span.Path, "method stays resolved after recovery (call %d)", i)
+		}
+	}
+	require.GreaterOrEqual(t, resolvedAt, 0, "method name recovers through traceparent churn")
+	t.Logf("method resolved from call %d after attach", resolvedAt)
+}
+
+// A client span the kernel did tie to a request in the process keeps that trace.
+func TestH2ClientSpanKeepsInProcessTrace(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(1))), nil, 78, 1, request.EventTypeHTTPClient, true)
+	ev.Tp.ParentId = [8]uint8{5}
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, ev)
+	assert.Equal(t, kernelTrace, span.TraceID)
+}
+
+// Java -> Java over gRPC: the server span keeps the kernel's id (calls on its
+// thread inherited it) and aliases the inbound traceparent the agent continues.
+func TestH2ServerSpanAliasesInboundTraceparent(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	for i := 0; i < 5; i++ {
+		ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(i))), nil, 79, uint32(2*i+1), request.EventTypeHTTP, true)
+		observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+		span := completeH2(t, parseContext, ev)
+		assert.Equal(t, kernelTrace, span.TraceID)
+		assert.Equal(t, w3cTrace(i), span.AliasTraceID, "call %d", i)
+		assert.Equal(t, pathA, span.Path)
+	}
+}
+
+// Go -> Java first hop over gRPC: nothing comes in, so the alias is the
+// traceresponse the app echoed in its trailers.
+func TestH2ServerSpanAliasesTraceresponseTrailer(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	reqEnc := &h2ConnEncoder{}
+	reqEnc.enc = hpack.NewEncoder(&reqEnc.buf)
+	respEnc := &h2ConnEncoder{}
+	respEnc.enc = hpack.NewEncoder(&respEnc.buf)
+
+	noTP := func() []hpack.HeaderField {
+		f := requestFields(pathA, "")
+		return f[:len(f)-2] // no traceparent, no grpc-timeout: a plain Go client
+	}
+
+	for i := 0; i < 5; i++ {
+		stream := uint32(2*i + 1)
+		ev := kernelEvent(reqEnc.frame(t, noTP()), nil, 80, stream, request.EventTypeHTTP, true)
+		observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+
+		headers := respEnc.frame(t, []hpack.HeaderField{
+			{Name: ":status", Value: "200"},
+			{Name: "content-type", Value: "application/grpc"},
+		})
+		trailers := respEnc.frame(t, []hpack.HeaderField{
+			{Name: "traceresponse", Value: w3c(100 + i)},
+			{Name: "grpc-status", Value: "0"},
+		})
+		for _, block := range [][]byte{headers, trailers} {
+			resp := kernelEvent(nil, block, 80, stream, request.EventTypeHTTP, false)
+			observeH2Headers(t, parseContext, resp, EventTypeKHTTP2ResponseHeaders)
+		}
+
+		span := completeH2(t, parseContext, ev)
+		assert.Equal(t, kernelTrace, span.TraceID)
+		assert.Equal(t, w3cTrace(100+i), span.AliasTraceID, "call %d", i)
+		assert.Equal(t, pathA, span.Path)
+	}
+}
+
+// The kernel's poisoning is sticky: only a new generation restarts tracking.
+func TestHpackGapSinceOnlyReportsNewGenerations(t *testing.T) {
+	var last uint8
+	assert.False(t, hpackGapSince(&last, 0, false))
+	assert.True(t, hpackGapSince(&last, 0, true), "no generation: the flag decides")
+	assert.True(t, hpackGapSince(&last, 1, true))
+	assert.False(t, hpackGapSince(&last, 1, true), "same gap reported again")
+	assert.True(t, hpackGapSince(&last, 2, true))
+	assert.False(t, hpackGapSince(&last, 1, true), "late event from an older gap")
+	last = 255
+	assert.True(t, hpackGapSince(&last, 1, true), "wraps past 255, skipping 0")
+}
+
+func TestParseW3CValue(t *testing.T) {
+	c, ok := parseW3CValue("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+	require.True(t, ok)
+	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", c.traceID.String())
+	assert.Equal(t, "b7ad6b7169203331", c.spanID.String())
+
+	for _, bad := range []string{
+		"", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331",
+		"00-00000000000000000000000000000000-b7ad6b7169203331-01", // zero trace id
+		"00-0af7651916cd43dd8448eb211c80319Z-b7ad6b7169203331-01",
+		"01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+	} {
+		_, ok := parseW3CValue(bad)
+		assert.False(t, ok, bad)
+	}
+}
