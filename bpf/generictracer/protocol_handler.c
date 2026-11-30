@@ -201,12 +201,24 @@ static __always_inline int handle_buf_with_args(void *ctx, bool use_bpf_loop) {
                     if (info->type == k_event_type_http_request) {
                         mark_http_server_thread_trace_response_sent(info);
                     }
+                    // Meesho fork (alias patch): the unparsed response buffer can
+                    // carry the app-echoed traceresponse header.
+                    if (info->resp_len < (u32)TRACE_BUF_SIZE * 8) {
+                        scan_response_traceresponse(args, info, use_bpf_loop);
+                    }
                 } else if (reading) {
                     info->len += args->bytes_len;
                 } else if (responding) {
                     info->end_monotime_ns = bpf_ktime_get_ns();
                     bpf_d_printk("bytes len %d, new bytes %d", info->resp_len, args->bytes_len);
                     info->resp_len += args->bytes_len;
+                    // Meesho fork (alias patch): response headers span several
+                    // writes, and continuation writes do not re-enter
+                    // obi_protocol_http (no status line, is_http() is false) —
+                    // they land here. Keep scanning while in the header region.
+                    if (info->resp_len < (u32)TRACE_BUF_SIZE * 8) {
+                        scan_response_traceresponse(args, info, use_bpf_loop);
+                    }
                 }
 
                 http_send_large_buffer(ctx,
