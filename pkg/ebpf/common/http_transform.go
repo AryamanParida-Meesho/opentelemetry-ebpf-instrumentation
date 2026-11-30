@@ -87,6 +87,7 @@ func httpInfoToSpanLegacy(info *HTTPInfo) request.Span {
 		TraceID:           info.Tp.TraceId,
 		SpanID:            info.Tp.SpanId,
 		ParentSpanID:      info.Tp.ParentId,
+		AliasTraceID:      info.AliasTraceId,
 		ParentConditional: info.ParentStatus == parentStatusConditional,
 		TraceFlags:        info.Tp.Flags,
 		Pid: request.PidInfo{

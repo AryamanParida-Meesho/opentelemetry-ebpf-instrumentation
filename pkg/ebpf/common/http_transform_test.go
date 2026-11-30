@@ -17,6 +17,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app"
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
@@ -407,6 +408,20 @@ func TestHTTPInfoParsing(t *testing.T) {
 		s := httpInfoToSpanLegacy(&tr)
 		assertMatchesInfo(t, &s, "POST", "/users", "127.0.0.1", "127.0.0.2", 8080, 200, 5)
 	})
+}
+
+func TestHTTPInfoEventToSpanCarriesAliasTraceID(t *testing.T) {
+	alias := [16]uint8{0x43, 0xeb, 0xf7, 0xa4, 0x55, 0xa1, 0xc1, 0x6b, 0x07, 0xdc, 0x8e, 0xd9, 0x34, 0x1d, 0x8f, 0xa6}
+
+	event := BPFHTTPInfo{Type: uint8(request.EventTypeHTTP), Status: 200}
+	event.ConnInfo.D_port = 8080
+	event.AliasTraceId = alias
+	copy(event.Buf[:], "GET /work HTTP/1.1\r\nHost: svc-a\r\n\r\n")
+
+	span, ignored, err := HTTPInfoEventToSpan(nil, &event)
+	require.NoError(t, err)
+	assert.False(t, ignored)
+	assert.Equal(t, trace.TraceID(alias), span.AliasTraceID)
 }
 
 func TestMethodURLParsing(t *testing.T) {
