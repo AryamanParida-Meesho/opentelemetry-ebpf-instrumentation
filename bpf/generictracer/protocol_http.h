@@ -782,6 +782,7 @@ static __always_inline void scan_response_traceresponse(const call_protocol_args
     bpf_probe_read(buf, buf_len, (void *)args->u_buf);
     buf[buf_len] = '\0';
 
+    bpf_d_printk("tr-scan read len=%d c0=%d c1=%d", buf_len, buf[0], buf[1]);
     const unsigned char *res = bpf_strstr_traceresponse_loop(buf, buf_len);
     if (res) {
         record_traceresponse_alias(info, res);
