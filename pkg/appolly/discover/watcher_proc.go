@@ -35,7 +35,10 @@ import (
 
 const (
 	defaultPollInterval = 5 * time.Second
-	emptyDuration       = time.Duration(0)
+	// readlink(/proc/<pid>/exe) appends this when the binary was replaced on
+	// disk; the process itself did not change
+	deletedExeSuffix = " (deleted)"
+	emptyDuration    = time.Duration(0)
 	// procStatBufSize safely fits /proc/<pid>/stat for our parsing path.
 	procStatBufSize = 4096
 )
@@ -107,6 +110,7 @@ func ProcessWatcherFunc(
 		interval:          cfg.Discovery.PollInterval,
 		pids:              map[app.PID]ProcessAttrs{},
 		pidPorts:          map[pidPort]ProcessAttrs{},
+		exes:              map[app.PID]string{},
 		listProcesses:     fetchProcessPorts,
 		executableReady:   ExecutableReady,
 		loadBPFWatcher:    loadBPFWatcher,
@@ -140,6 +144,10 @@ type pollAccounter struct {
 	// last polled process:ports accessible by a combination of pid/connection port
 	// same process might appear several times
 	pidPorts map[pidPort]ProcessAttrs
+	// executable each tracked process was last seen running. An exec keeps the
+	// PID but replaces the executable (e.g. a shell entrypoint that execs the
+	// app), and the process must then be analyzed again.
+	exes map[app.PID]string
 	// injectable function
 	listProcesses func(bool) (map[app.PID]ProcessAttrs, error)
 	// injectable function
@@ -235,6 +243,7 @@ func (pa *pollAccounter) forgetPIDs(pids []app.PID) {
 	defer pa.pidsMu.Unlock()
 	for _, pid := range pids {
 		delete(pa.pids, pid)
+		delete(pa.exes, pid)
 	}
 	for pp := range pa.pidPorts {
 		if slices.Contains(pids, pp.Pid) {
@@ -249,6 +258,7 @@ func (pa *pollAccounter) forgetAll() {
 	defer pa.pidsMu.Unlock()
 	clear(pa.pids)
 	clear(pa.pidPorts)
+	clear(pa.exes)
 }
 
 func (pa *pollAccounter) bpfWatcherIsReady() {
@@ -324,6 +334,18 @@ func (pa *pollAccounter) snapshot(fetchedProcs map[app.PID]ProcessAttrs) []Event
 	notReadyProcs := map[app.PID]struct{}{}
 	// notify processes that are new, or already existed but have a new connection
 	for pid, proc := range fetchedProcs {
+		if previous, tracked := pa.pids[pid]; tracked && pa.replacedByExec(pid) {
+			// same PID, different executable: forget the old one and analyze the new one
+			events = append(events,
+				Event[ProcessAttrs]{Type: EventDeleted, Obj: previous},
+				Event[ProcessAttrs]{Type: EventCreated, Obj: proc})
+			reportedProcs[pid] = struct{}{}
+			for _, port := range proc.openPorts {
+				currentPidPorts[pidPort{Pid: pid, Port: port}] = proc
+			}
+			log.Debug("process replaced by exec", "pid", pid)
+			continue
+		}
 		// if the process does not have open ports, we might still notify it
 		// for example, if it's a client with ephemeral connections, which might be later matched by executable name
 		if len(proc.openPorts) == 0 {
@@ -352,6 +374,7 @@ func (pa *pollAccounter) snapshot(fetchedProcs map[app.PID]ProcessAttrs) []Event
 	for pid, proc := range pa.pids {
 		if _, ok := fetchedProcs[pid]; !ok {
 			events = append(events, Event[ProcessAttrs]{Type: EventDeleted, Obj: proc})
+			delete(pa.exes, pid)
 			log.Debug("process removed", "pid", pid)
 		}
 	}
@@ -409,6 +432,7 @@ func (pa *pollAccounter) checkNewProcessConnectionNotification(
 			exec, ok := pa.executableReady(pp.Pid)
 			if ok {
 				wplog().Debug("Executable ready", "path", exec, "pid", pp.Pid, "port", port)
+				pa.rememberExecutable(pp.Pid, exec)
 				return true
 			}
 			notReadyProcs[pp.Pid] = struct{}{}
@@ -430,6 +454,7 @@ func (pa *pollAccounter) checkNewProcessNotification(pid app.PID, reportedProcs,
 			exec, ok := pa.executableReady(pid)
 			if ok {
 				wplog().Debug("Executable ready", "path", exec, "pid", pid)
+				pa.rememberExecutable(pid, exec)
 				return true
 			}
 			notReadyProcs[pid] = struct{}{}
@@ -437,6 +462,26 @@ func (pa *pollAccounter) checkNewProcessNotification(pid app.PID, reportedProcs,
 		}
 	}
 	return false
+}
+
+// rememberExecutable records the executable a process was reported with.
+func (pa *pollAccounter) rememberExecutable(pid app.PID, exe string) {
+	if pa.exes == nil {
+		pa.exes = map[app.PID]string{}
+	}
+	pa.exes[pid] = strings.TrimSuffix(exe, deletedExeSuffix)
+}
+
+// replacedByExec reports whether an already tracked process now runs a
+// different executable than the one it was reported with.
+func (pa *pollAccounter) replacedByExec(pid app.PID) bool {
+	previous, known := pa.exes[pid]
+	exe, ready := pa.executableReady(pid)
+	if !ready {
+		return false
+	}
+	pa.rememberExecutable(pid, exe)
+	return known && previous != pa.exes[pid]
 }
 
 func ProcessAgeFunc() func(app.PID) time.Duration {

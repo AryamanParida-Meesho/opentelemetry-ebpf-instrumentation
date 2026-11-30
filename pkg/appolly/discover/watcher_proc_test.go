@@ -373,3 +373,32 @@ func TestForgetPIDs_ReemitsExistingProcess(t *testing.T) {
 	events4 := acc.snapshot(procs)
 	assert.Empty(t, events4)
 }
+
+func TestWatcher_ExecIsReportedAsNewProcess(t *testing.T) {
+	exe := "/usr/bin/dash"
+	acc := pollAccounter{
+		cfg:             &obi.Config{},
+		pids:            map[app.PID]ProcessAttrs{},
+		pidPorts:        map[pidPort]ProcessAttrs{},
+		exes:            map[app.PID]string{},
+		executableReady: func(app.PID) (string, bool) { return exe, true },
+	}
+	shell := ProcessAttrs{pid: 7}
+	require.Equal(t,
+		[]Event[ProcessAttrs]{{Type: EventCreated, Obj: shell}},
+		acc.snapshot(map[app.PID]ProcessAttrs{7: shell}))
+
+	assert.Empty(t, acc.snapshot(map[app.PID]ProcessAttrs{7: shell}), "same executable")
+
+	exe = "/usr/bin/dash (deleted)"
+	assert.Empty(t, acc.snapshot(map[app.PID]ProcessAttrs{7: shell}), "binary replaced on disk is not an exec")
+
+	// the entrypoint shell execs the app: same PID, new executable
+	exe = "/usr/local/bin/node"
+	node := ProcessAttrs{pid: 7, openPorts: []uint32{8080}}
+	require.Equal(t,
+		[]Event[ProcessAttrs]{{Type: EventDeleted, Obj: shell}, {Type: EventCreated, Obj: node}},
+		acc.snapshot(map[app.PID]ProcessAttrs{7: node}))
+
+	assert.Empty(t, acc.snapshot(map[app.PID]ProcessAttrs{7: node}), "reported once")
+}
