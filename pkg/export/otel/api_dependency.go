@@ -103,7 +103,7 @@ func (a *apiDepTracker) Span(span *request.Span) {
 func (a *apiDepTracker) addEgress(span *request.Span) {
 	call := apiDepCall{
 		dstAPI:     span.TraceName(),
-		serverAddr: request.HTTPClientHost(span),
+		serverAddr: request.HTTPClientServerAddr(span),
 		parented:   span.ParentSpanID.IsValid(),
 	}
 	a.mu.Lock()
