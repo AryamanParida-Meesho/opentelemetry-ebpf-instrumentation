@@ -70,10 +70,12 @@ type Tracer struct {
 	pidsFilter              ebpfcommon.ServiceFilter
 	pidsMu                  sync.Mutex
 	instrumentedPids        ebpfcommon.PIDBitmap
-	otelTracesPids          ebpfcommon.PIDBitmap
-	pidsStopped             bool
-	closerMu                sync.Mutex
-	detached                bool
+	// processes admitted by the language restriction, when there is one
+	languagePIDs   map[app.PID]struct{}
+	otelTracesPids ebpfcommon.PIDBitmap
+	pidsStopped    bool
+	closerMu       sync.Mutex
+	detached       bool
 }
 
 const (
@@ -102,7 +104,11 @@ func New(cfg *obi.Config, pidsFilter ebpfcommon.ServiceFilter) *Tracer {
 }
 
 // AllowPID enrolls the process's client connections: new ones at connect, earlier ones by backfill
-func (p *Tracer) AllowPID(pid app.PID, _ uint32, _ *exec.FileInfo) {
+func (p *Tracer) AllowPID(pid app.PID, _ uint32, fi *exec.FileInfo) {
+	if p.cfg.EBPF.PropagationLanguageFiltered() && !p.admitLanguage(pid, fi) {
+		return
+	}
+
 	// every client socket is enrolled at establishment, so only the earlier ones are left
 	if !p.enrollInstrumentedOnly {
 		p.backfillNetns(pid)
@@ -112,7 +118,10 @@ func (p *Tracer) AllowPID(pid app.PID, _ uint32, _ *exec.FileInfo) {
 	p.syncInstrumentedPids()
 }
 
-func (p *Tracer) BlockPID(app.PID, uint32) {
+func (p *Tracer) BlockPID(pid app.PID, _ uint32) {
+	if p.cfg.EBPF.PropagationLanguageFiltered() {
+		p.forgetLanguagePID(pid)
+	}
 	if p.enrollInstrumentedOnly {
 		p.syncInstrumentedPids()
 	}
@@ -139,7 +148,7 @@ func (p *Tracer) rebuildInstrumentedPids() []app.PID {
 		return nil
 	}
 
-	added, err := p.instrumentedPids.Rebuild(p.bpfObjects.InstrumentedPids, p.pidsFilter,
+	added, err := p.instrumentedPids.Rebuild(p.bpfObjects.InstrumentedPids, p.enrollmentFilter(),
 		ebpfcommon.PIDTypeKProbes|ebpfcommon.PIDTypeGo, p.log)
 	if err != nil {
 		p.log.Error("can't update the processes enrolled for context propagation", "error", err)
@@ -216,6 +225,14 @@ func (p *Tracer) LoadSpecs() ([]*ebpfcommon.SpecBundle, error) {
 	}
 
 	p.enrollInstrumentedOnly = p.canBackfillSockets()
+	if !p.enrollInstrumentedOnly && p.cfg.EBPF.PropagationLanguageFiltered() {
+		// The host-wide fallback would enroll the sockets of every process, the
+		// excluded languages included. Enroll per process anyway: new sockets at
+		// connect, earlier ones by the per-namespace backfill of admitted processes.
+		p.log.Info("context propagation is restricted to some languages: enrolling sockets per process",
+			"languages", p.cfg.EBPF.ContextPropagationLanguages)
+		p.enrollInstrumentedOnly = true
+	}
 
 	bundles := []*ebpfcommon.SpecBundle{{
 		Spec:      spec,

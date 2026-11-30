@@ -37,6 +37,7 @@ import (
 
 	"go.opentelemetry.io/obi/pkg/appolly/app"
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
+	"go.opentelemetry.io/obi/pkg/appolly/app/svc"
 	"go.opentelemetry.io/obi/pkg/appolly/discover/exec"
 	"go.opentelemetry.io/obi/pkg/appolly/services"
 	"go.opentelemetry.io/obi/pkg/config"
@@ -470,12 +471,15 @@ func (p *Tracer) BlockPID(pid app.PID, ns uint32) {
 	}
 }
 
+// goLanguage is the telemetry.sdk.language of the processes this tracer handles.
+var goLanguage = svc.InstrumentableGolang.String()
+
 func (p *Tracer) supportsContextPropagation() bool {
 	return !ebpfcommon.IntegrityModeOverride && supportsContextPropagationWithProbe(p.log)
 }
 
 func (p *Tracer) headerPropagationEnabled() bool {
-	return p != nil && p.cfg != nil && p.cfg.ContextPropagation.HasHeaders() &&
+	return p != nil && p.cfg != nil && p.cfg.PropagatesHeadersFor(goLanguage) &&
 		p.supportsContextPropagation()
 }
 
@@ -518,7 +522,7 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 
 	m := map[string]any{
 		"g_bpf_debug":                    p.cfg.BpfDebug,
-		"g_bpf_header_propagation":       p.cfg.ContextPropagation.HasHeaders(),
+		"g_bpf_header_propagation":       p.cfg.PropagatesHeadersFor(goLanguage),
 		"g_bpf_probe_write_user_enabled": p.supportsContextPropagation(),
 		"g_go_h2_write_fail_step":        goH2WriteFailStepForTest,
 		"wakeup_data_bytes":              ebpfcommon.WakeupDataBytes(p.cfg.WakeupLen, unsafe.Sizeof(ebpfcommon.HTTPRequestTrace{}), eventsRingBufSize),
@@ -1798,7 +1802,7 @@ func GoH2OwnershipProbeSymbols() []string {
 
 func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc {
 	grpcNewStream := &ebpfcommon.ProbeDesc{Start: p.bpfObjects.ObiUprobeTransportHttp2ClientNewStream}
-	if p.cfg != nil && p.cfg.ContextPropagation.HasHeaders() {
+	if p.cfg != nil && p.cfg.PropagatesHeadersFor(goLanguage) {
 		// the return probe only hands the stream to header injection
 		grpcNewStream.End = p.bpfObjects.ObiUprobeTransportHttp2ClientNewStreamReturns
 	}

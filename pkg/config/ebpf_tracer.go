@@ -93,6 +93,13 @@ type EBPFTracer struct {
 	// Can be a combination of: headers, tcp (e.g., "headers,tcp" or "all")
 	ContextPropagation ContextPropagationMode `yaml:"context_propagation" env:"OTEL_EBPF_BPF_CONTEXT_PROPAGATION"`
 
+	// ContextPropagationLanguages (Meesho fork) restricts context propagation to
+	// processes of these languages, by their telemetry.sdk.language name (e.g.
+	// "go"). Empty propagates for every instrumented process, as upstream does.
+	// When set, the socket-level injector enrolls only the listed processes'
+	// sockets and never falls back to enrolling every socket on the host.
+	ContextPropagationLanguages []string `yaml:"context_propagation_languages" env:"OTEL_EBPF_BPF_CONTEXT_PROPAGATION_LANGUAGES" envSeparator:","`
+
 	// Skips checking the kernel version for bpf_loop functionality. Some modified kernels have this
 	// backported prior to version 5.17.
 	OverrideBPFLoopEnabled bool `yaml:"override_bpfloop_enabled" env:"OTEL_EBPF_OVERRIDE_BPF_LOOP_ENABLED" validate:"boolean"`
@@ -342,4 +349,29 @@ func (ContextPropagationMode) JSONSchema() *jsonschema.Schema {
 		Title:       "Context Propagation Mode",
 		Description: "Configures distributed context propagation. Can be 'all' to enable all methods, 'disabled'/'' to disable, or a comma-separated list of methods: 'headers' for HTTP headers, 'tcp' for TCP options (e.g. \"headers,tcp\").",
 	}
+}
+
+// PropagationLanguageFiltered reports whether context propagation is restricted
+// to some languages.
+func (e *EBPFTracer) PropagationLanguageFiltered() bool {
+	return len(e.ContextPropagationLanguages) > 0
+}
+
+// PropagatesForLanguage reports whether context propagation may write into the
+// requests of a process of this language (its telemetry.sdk.language name).
+func (e *EBPFTracer) PropagatesForLanguage(lang string) bool {
+	if !e.PropagationLanguageFiltered() {
+		return true
+	}
+	for _, l := range e.ContextPropagationLanguages {
+		if strings.EqualFold(strings.TrimSpace(l), lang) {
+			return true
+		}
+	}
+	return false
+}
+
+// PropagatesHeadersFor reports whether HTTP header propagation is on for this language.
+func (e *EBPFTracer) PropagatesHeadersFor(lang string) bool {
+	return e.ContextPropagation.HasHeaders() && e.PropagatesForLanguage(lang)
 }
