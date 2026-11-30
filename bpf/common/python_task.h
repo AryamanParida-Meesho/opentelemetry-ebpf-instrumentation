@@ -12,6 +12,7 @@
 #include <maps/python_context_task.h>
 #include <maps/python_task_state.h>
 #include <maps/server_traces.h>
+#include <maps/tp_info_mem.h>
 
 #include <pid/pid_helpers.h>
 
@@ -154,6 +155,44 @@ resolve_python_task_from_context(u64 pid_tgid, u64 context, python_task_ref_t *t
     return PYTHON_TASK_RESOLVED;
 }
 
+// The request a task was created under, if this is still the same task instance.
+static __always_inline const python_task_request_t *
+python_task_request_of(u64 pid_tgid, const python_task_ref_t *task_ref) {
+    if (!task_ref || !task_ref->addr) {
+        return NULL;
+    }
+
+    const python_addr_key_t key = python_addr_key(pid_tgid, task_ref->addr);
+    const python_task_request_t *req =
+        (const python_task_request_t *)bpf_map_lookup_elem(&python_task_request, &key);
+    if (!req || req->generation != task_ref->generation) {
+        return NULL;
+    }
+    return req;
+}
+
+// The request a task belongs to: the one in flight on its connection, unless the
+// task was created under an earlier request on that connection that has finished.
+static __always_inline tp_info_pid_t *
+python_task_server_trace(u64 pid_tgid, const python_task_ref_t *task_ref, tp_info_pid_t *current) {
+    const python_task_request_t *req = python_task_request_of(pid_tgid, task_ref);
+    if (!req) {
+        return current;
+    }
+
+    if (current && *(const u64 *)current->tp.span_id == *(const u64 *)req->server.tp.span_id) {
+        return current;
+    }
+
+    tp_info_pid_t *own = (tp_info_pid_t *)tp_info_backup_mem();
+    if (!own) {
+        return NULL;
+    }
+    *own = req->server;
+    bpf_dbg_printk("python task outlived its request task=%llx", task_ref->addr);
+    return own;
+}
+
 // Walk the task parent chain, validating each task instance before using its state.
 static __always_inline tp_info_pid_t *find_python_owning_server_trace(
     u64 pid_tgid, python_task_ref_t task_ref, python_task_resolution_t *resolution) {
@@ -171,7 +210,8 @@ static __always_inline tp_info_pid_t *find_python_owning_server_trace(
             return NULL;
         }
         if (task_state.conn.port) {
-            tp_info_pid_t *tp = bpf_map_lookup_elem(&server_traces_aux, &task_state.conn);
+            tp_info_pid_t *tp = python_task_server_trace(
+                pid_tgid, &task_ref, bpf_map_lookup_elem(&server_traces_aux, &task_state.conn));
             if (tp) {
                 if (resolution) {
                     *resolution = PYTHON_TASK_RESOLVED;

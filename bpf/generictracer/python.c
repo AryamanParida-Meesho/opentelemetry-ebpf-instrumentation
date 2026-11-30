@@ -285,6 +285,36 @@ int GUARDED_PROG(obi_uprobe_copy_context, struct pt_regs *, ctx) {
     return 0;
 }
 
+// Remember the request the new task is created under: its parent's, or else the
+// one in flight on its connection. A finished request is not the task's, e.g. for
+// a per-connection task created at accept while the entry still holds an earlier
+// connection's request.
+static __always_inline void remember_task_request(const u64 pid_tgid,
+                                                  const python_addr_key_t *task_key,
+                                                  const u64 generation,
+                                                  const python_task_ref_t *parent,
+                                                  const connection_info_part_t *conn) {
+    python_task_request_t *req = python_task_request_scratch_mem();
+    if (!req) {
+        return;
+    }
+
+    const python_task_request_t *parent_req = python_task_request_of(pid_tgid, parent);
+    if (parent_req) {
+        req->server = parent_req->server;
+    } else {
+        const tp_info_pid_t *server =
+            conn->port ? bpf_map_lookup_elem(&server_traces_aux, conn) : NULL;
+        if (!server || !server->valid || server->response_sent) {
+            return;
+        }
+        req->server = *server;
+    }
+
+    req->generation = generation;
+    bpf_map_update_elem(&python_task_request, task_key, req, BPF_ANY);
+}
+
 SEC("uprobe/_asyncio.so:_asyncio_Task___init__")
 int GUARDED_PROG(obi_uprobe_task_init, struct pt_regs *, ctx) {
     const u64 id = bpf_get_current_pid_tgid();
@@ -394,7 +424,11 @@ int GUARDED_PROG(obi_uprobe_task_init, struct pt_regs *, ctx) {
     const long err = bpf_map_update_elem(&python_task_state, &child_task_key, &task_state, BPF_ANY);
     if (err) {
         bpf_dbg_printk("python task store failed task=%llx err=%ld", child_task, err);
+        return 0;
     }
+
+    remember_task_request(
+        id, &child_task_key, generation, parent_state_found ? &parent_ref : NULL, &task_state.conn);
 
     return 0;
 }
