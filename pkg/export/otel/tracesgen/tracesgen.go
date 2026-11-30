@@ -911,7 +911,11 @@ func traceAttributesSelectorInternal(span *request.Span, optionalAttrs map[attr.
 			request.ServerPort(span.HostPort),
 		)
 		attrs = appendIfSet(attrs, request.ClientAddr, request.PeerAsClient(span))
-		attrs = appendIfSet(attrs, request.ServerAddr, request.SpanHost(span))
+		serverAddr := request.SpanHost(span)
+		if span.RequestAuthority != "" {
+			serverAddr = request.HostWithoutPort(span.RequestAuthority)
+		}
+		attrs = appendIfSet(attrs, request.ServerAddr, serverAddr)
 		// GRPCStatusCodeString returns "" for statuses outside the gRPC enum
 		// (e.g. an HTTP code that leaked through protocol detection): omit
 		// the attribute instead of inventing a value.
@@ -1675,7 +1679,7 @@ func traceAttributesSelectorInternal(span *request.Span, optionalAttrs map[attr.
 			semconv.RPCSystemNameGRPC,
 			request.ServerPort(span.HostPort),
 		)
-		attrs = appendIfSet(attrs, request.ServerAddr, request.HostAsServer(span))
+		attrs = appendIfSet(attrs, request.ServerAddr, request.GRPCServerAddr(span))
 		attrs = appendPeerService(attrs, span, optionalAttrs)
 		// See the EventTypeGRPC case: omit the status code attribute when the
 		// span status is not a valid gRPC code.

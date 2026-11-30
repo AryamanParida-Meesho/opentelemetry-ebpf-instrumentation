@@ -104,6 +104,12 @@ func spanOTELGetters(name attr.Name) (attributes.Getter[*Span, attribute.KeyValu
 
 				return attribute.KeyValue{}
 			}
+			// gRPC and other h2 spans: prefer the dialed :authority over the
+			// connection peer, which through a proxy names the proxy
+			// (Meesho fork: authority-precedence patch).
+			if s.RequestAuthority != "" {
+				return ServerAddr(HostWithoutPort(s.RequestAuthority))
+			}
 			return ServerAddr(HostAsServer(s))
 		}
 	case attr.ServerPort:

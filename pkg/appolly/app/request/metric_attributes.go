@@ -265,6 +265,13 @@ func HostFromSchemeHost(span *Span) string {
 // HTTPClientHost returns the host an HTTP client request was sent to, as the
 // request named it: the Host header keeps a non-default port.
 func HTTPClientHost(span *Span) string {
+	// The :authority pseudo-header names the logical destination the caller
+	// dialed. Prefer it over the connection peer, which through a proxy is the
+	// proxy, not the server (Meesho fork: authority-precedence patch).
+	if span.RequestAuthority != "" {
+		return span.RequestAuthority
+	}
+
 	if host := HostFromSchemeHost(span); host != "" {
 		return host
 	}
@@ -276,6 +283,17 @@ func HTTPClientHost(span *Span) string {
 // which semconv defines without the port.
 func HTTPClientServerAddr(span *Span) string {
 	return HostWithoutPort(HTTPClientHost(span))
+}
+
+// GRPCServerAddr names a gRPC span's server: the :authority the client dialed
+// when captured, else the connection-derived host. Through a proxy the
+// connection peer is the proxy, so the dialed authority is the truthful
+// destination (Meesho fork: authority-precedence patch).
+func GRPCServerAddr(span *Span) string {
+	if span.RequestAuthority != "" {
+		return HostWithoutPort(span.RequestAuthority)
+	}
+	return HostAsServer(span)
 }
 
 // HostWithoutPort strips the port, and the brackets of an IPv6 literal, from a
