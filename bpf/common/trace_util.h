@@ -97,6 +97,68 @@ static __always_inline bool valid_traceparent(const unsigned char *p) {
     return val[k_tp_val_dash1] == '-' && val[k_tp_val_dash2] == '-' && val[k_tp_val_dash3] == '-';
 }
 
+// Meesho fork (alias patch): the app's own instrumentation echoes its trace
+// context in a "traceresponse" response header (W3C trace-context response
+// draft) so the server span can adopt the in-process trace id when the
+// request carried no traceparent. The name is 15 bytes ("traceresponse: ");
+// the 55-byte ver-traceid-spanid-flags value matches traceparent's.
+enum : u32 {
+    k_tr_name_len = 15,
+    k_tr_header_len = k_tr_name_len + 55,
+};
+
+static __always_inline bool is_traceresponse(const unsigned char *p) {
+    return ((p[0] == 'T') || (p[0] == 't')) && (p[1] == 'r') && (p[2] == 'a') && (p[3] == 'c') &&
+           (p[4] == 'e') && ((p[5] == 'r') || (p[5] == 'R')) && (p[6] == 'e') && (p[7] == 's') &&
+           (p[8] == 'p') && (p[9] == 'o') && (p[10] == 'n') && (p[11] == 's') && (p[12] == 'e') &&
+           (p[13] == ':') && (p[14] == ' ');
+}
+
+static __always_inline bool valid_traceresponse(const unsigned char *p) {
+    const unsigned char *val = p + k_tr_name_len;
+    return val[2] == '-' && val[2 + 1 + 32] == '-' && val[2 + 1 + 32 + 1 + 16] == '-';
+}
+
+static int tr_match(u32 index, void *data) {
+    if (index >= (TRACE_BUF_SIZE - k_tr_header_len)) {
+        return 1;
+    }
+
+    struct callback_ctx *ctx = data;
+    unsigned char *s = &(ctx->buf[index]);
+
+    if (is_traceresponse(s) && valid_traceresponse(s)) {
+        ctx->pos = index;
+        return 1;
+    }
+
+    return 0;
+}
+
+static __always_inline unsigned char *bpf_strstr_traceresponse_loop(unsigned char *buf,
+                                                                    const u16 buf_len) {
+    if (!g_bpf_traceresponse_enabled) {
+        return NULL;
+    }
+
+    if (buf_len < k_tr_header_len) {
+        return NULL;
+    }
+
+    const u32 nr_loops =
+        min((u32)buf_len - k_tr_header_len + 1, (u32)(TRACE_BUF_SIZE - k_tr_header_len));
+
+    struct callback_ctx data = {.buf = buf, .pos = k_tp_pos_not_found};
+
+    bpf_loop(nr_loops, tr_match, &data, 0);
+
+    if (data.pos != k_tp_pos_not_found) {
+        return (data.pos > (TRACE_BUF_SIZE - k_tr_header_len)) ? NULL : &buf[data.pos];
+    }
+
+    return NULL;
+}
+
 static int tp_match(u32 index, void *data) {
     if (index >= (TRACE_BUF_SIZE - TRACE_PARENT_HEADER_LEN)) {
         return 1;

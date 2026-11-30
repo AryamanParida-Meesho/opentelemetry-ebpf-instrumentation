@@ -287,6 +287,7 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 
 	m["g_bpf_debug"] = p.cfg.EBPF.BpfDebug
 	m["g_bpf_traceparent_enabled"] = p.cfg.EBPF.TrackRequestHeaders || p.cfg.EBPF.ContextPropagation.IsEnabled()
+	m["g_bpf_traceresponse_enabled"] = p.cfg.EBPF.TraceResponseAdopt
 	m["g_bpf_header_propagation"] = p.cfg.EBPF.ContextPropagation.HasHeaders()
 	canWriteHeaders := p.cfg.EBPF.ContextPropagation.HasHeaders() && !ebpfcommon.IntegrityModeOverride &&
 		ebpfcommon.SupportsContextPropagationWithProbe(p.log)

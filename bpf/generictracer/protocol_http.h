@@ -737,6 +737,90 @@ static __always_inline void inherit_http1_server_traceparent(const call_protocol
     set_http1_connection_trace(args, info, TRACE_TYPE_SERVER);
 }
 
+// Meesho fork (alias patch): adopt the trace id the app's own instrumentation
+// echoed in a traceresponse response header. Only the trace id and the parent
+// (the app's server span id) are taken; our span id and flags stay ours. When
+// the inbound request already carried the same trace id this is a no-op.
+static __always_inline void adopt_traceresponse(const call_protocol_args_t *args,
+                                                http_info_t *info,
+                                                const unsigned char *header) {
+    const unsigned char *val = header + k_tr_name_len;
+
+    unsigned char new_trace_id[TRACE_ID_SIZE_BYTES];
+    decode_hex(new_trace_id, (unsigned char *)val + 3, TRACE_ID_CHAR_LEN);
+    if (bpf_memcmp(new_trace_id, info->tp.trace_id, TRACE_ID_SIZE_BYTES) == 0) {
+        return;
+    }
+
+    unsigned char previous_trace_id[TRACE_ID_SIZE_BYTES];
+    __builtin_memcpy(previous_trace_id, info->tp.trace_id, sizeof(previous_trace_id));
+    unsigned char previous_span_id[SPAN_ID_SIZE_BYTES];
+    __builtin_memcpy(previous_span_id, info->tp.span_id, sizeof(previous_span_id));
+
+    trace_key_t owner_key = {};
+    tp_info_pid_t *owner = http_server_thread_trace(info, &owner_key);
+    tp_info_pid_t *aux = http1_server_aux_trace(args, info);
+    tp_info_t *goroutine_tp = http1_server_goroutine_trace(args, info);
+
+    __builtin_memcpy(info->tp.trace_id, new_trace_id, sizeof(info->tp.trace_id));
+    decode_hex(
+        info->tp.parent_id, (unsigned char *)val + 3 + TRACE_ID_CHAR_LEN + 1, SPAN_ID_CHAR_LEN);
+
+    bpf_d_printk("server adopts traceresponse, owner=%d, aux=%d, goroutine=%d",
+                 owner != NULL,
+                 aux != NULL,
+                 goroutine_tp != NULL);
+
+    if (owner) {
+        owner->tp = info->tp;
+    }
+
+    if (aux) {
+        aux->tp = info->tp;
+    }
+
+    if (goroutine_tp) {
+        *goroutine_tp = info->tp;
+    }
+
+    if (http_server_index_enabled()) {
+        unindex_http_server_trace_id(args->pid_conn.pid, previous_trace_id, info->tp.span_id);
+        index_http_server_trace(&args->pid_conn, info);
+    }
+
+    set_http1_connection_trace(args, info, TRACE_TYPE_SERVER);
+    http_rekey_request_large_buffer(info, args->direction, previous_trace_id, previous_span_id);
+}
+
+// Scans a server response's first buffer for an app-echoed traceresponse
+// header (Meesho fork alias patch). bpf_loop-only: kernels without it skip.
+static __always_inline void scan_response_traceresponse(const call_protocol_args_t *args,
+                                                        http_info_t *info,
+                                                        bool use_bpf_loop) {
+    if (!g_bpf_traceresponse_enabled || !use_bpf_loop) {
+        return;
+    }
+
+    if (info->type != k_event_type_http_request) {
+        return;
+    }
+
+    unsigned char *buf = tp_char_buf_mem();
+    if (!buf) {
+        return;
+    }
+
+    u16 buf_len = args->bytes_len;
+    bpf_clamp_umax(buf_len, TRACE_BUF_SIZE - 1);
+    bpf_probe_read(buf, buf_len, (void *)args->u_buf);
+    buf[buf_len] = '\0';
+
+    const unsigned char *res = bpf_strstr_traceresponse_loop(buf, buf_len);
+    if (res) {
+        adopt_traceresponse(args, info, res);
+    }
+}
+
 // update_http1_request_context handles the replacement of the trace context of a late
 // discovery of a traceparent in the header buffers of an incoming request.
 static __always_inline void
@@ -1204,6 +1288,9 @@ static __always_inline int __obi_protocol_http(struct pt_regs *ctx, bool use_bpf
 
         return 0;
     } else if ((args->packet_type == PACKET_TYPE_RESPONSE) && (info->status == 0)) {
+        // Meesho fork (alias patch): adopt an app-echoed traceresponse before
+        // the response handling tears the server trace stores down.
+        scan_response_traceresponse(args, info, use_bpf_loop);
         handle_http_response(
             args->small_buf, &args->pid_conn, info, args->bytes_len, args->lw_thread);
         http_send_large_buffer(ctx,

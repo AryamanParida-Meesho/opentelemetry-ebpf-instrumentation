@@ -75,6 +75,13 @@ type EBPFTracer struct {
 	// headers to process any 'Traceparent' fields.
 	TrackRequestHeaders bool `yaml:"track_request_headers" env:"OTEL_EBPF_BPF_TRACK_REQUEST_HEADERS" validate:"boolean"`
 
+	// TraceResponseAdopt (Meesho fork, alias patch) scans HTTP/1 server
+	// responses for an app-echoed "traceresponse" header and adopts its trace
+	// id for the server span, so in-process instrumentation (e.g. the OTel
+	// javaagent) and node-level spans agree even when the inbound request
+	// carried no traceparent.
+	TraceResponseAdopt bool `yaml:"trace_response_adopt" env:"OTEL_EBPF_BPF_TRACE_RESPONSE_ADOPT" validate:"boolean"`
+
 	// Must be at least 0
 	HTTPRequestTimeout time.Duration `yaml:"http_request_timeout" env:"OTEL_EBPF_BPF_HTTP_REQUEST_TIMEOUT" validate:"gte=0"`
 

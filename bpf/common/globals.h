@@ -7,6 +7,9 @@
 
 volatile const bool g_bpf_debug = false;
 volatile const bool g_bpf_traceparent_enabled = false;
+// Meesho fork (alias patch): scan HTTP/1 server responses for an app-echoed
+// "traceresponse" header and adopt its trace id for the server span.
+volatile const bool g_bpf_traceresponse_enabled = false;
 volatile const bool g_bpf_header_propagation = false;
 volatile const bool g_bpf_probe_write_user_enabled = false;
 volatile const bool g_bpf_java_http1_enabled = false;
