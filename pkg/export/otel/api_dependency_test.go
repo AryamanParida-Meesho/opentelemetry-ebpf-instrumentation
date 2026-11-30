@@ -6,6 +6,7 @@ package otel
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,10 +21,12 @@ import (
 
 type fakeCounter struct {
 	embedded.Int64Counter
-	adds []map[string]string
+	adds   []map[string]string
+	values []int64
 }
 
-func (f *fakeCounter) Add(_ context.Context, _ int64, opts ...instrument.AddOption) {
+func (f *fakeCounter) Add(_ context.Context, n int64, opts ...instrument.AddOption) {
+	f.values = append(f.values, n)
 	labels := map[string]string{}
 	cfg := instrument.NewAddConfig(opts)
 	set := cfg.Attributes()
@@ -76,8 +79,39 @@ func serverSpan(t trace2.TraceID, name string) *request.Span {
 }
 
 func newTestTracker() (*apiDepTracker, *fakeCounter, *fakeCounter) {
-	c, o := &fakeCounter{}, &fakeCounter{}
-	return newAPIDepTracker(context.Background(), c, o), c, o
+	tr, c, o, _ := newTestTrackerWithDrops()
+	return tr, c, o
+}
+
+func newTestTrackerWithDrops() (*apiDepTracker, *fakeCounter, *fakeCounter, *fakeCounter) {
+	c, o, d := &fakeCounter{}, &fakeCounter{}, &fakeCounter{}
+	return newAPIDepTracker(context.Background(), c, o, d), c, o, d
+}
+
+// fakeClock lets tests move the tracker's wall clock.
+type fakeClock struct{ t time.Time }
+
+func (f *fakeClock) now() time.Time          { return f.t }
+func (f *fakeClock) advance(d time.Duration) { f.t = f.t.Add(d) }
+
+func withClock(tr *apiDepTracker) *fakeClock {
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	tr.now = clk.now
+	return clk
+}
+
+func timed(s *request.Span, start, end int64) *request.Span {
+	s.Start, s.End = start, end
+	return s
+}
+
+// droppedBy sums api_dependency_dropped_total per reason.
+func droppedBy(d *fakeCounter) map[string]int64 {
+	out := map[string]int64{}
+	for i, labels := range d.adds {
+		out[labels["reason"]] += d.values[i]
+	}
+	return out
 }
 
 func TestAPIDep_JoinsEgressToEntry(t *testing.T) {
@@ -147,6 +181,79 @@ func TestAPIDep_InvalidTraceIgnored(t *testing.T) {
 	tr.Span(s)
 	tr.Span(serverSpan(trace2.TraceID{}, "/entry"))
 	assert.Empty(t, c.adds)
+}
+
+func TestAPIDep_LateCallJoinsFinishedEntry(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	withClock(tr)
+
+	// the entry span is delivered before a call that ran inside it
+	tr.Span(timed(serverSpan(tid(4), "/checkout"), 100, 200))
+	tr.Span(timed(clientSpan(tid(4), "/inventory", "svc-b", true), 120, 150))
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /checkout", c.adds[0]["entry_api"])
+	assert.Equal(t, "GET /inventory", c.adds[0]["dst_api"])
+}
+
+func TestAPIDep_LaterRequestOfSameTraceIsNotMistaken(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	withClock(tr)
+
+	tr.Span(timed(serverSpan(tid(5), "/first"), 100, 200))
+	// same trace enters the service again; its call runs after /first ended
+	tr.Span(timed(clientSpan(tid(5), "/stock", "svc-c", true), 300, 350))
+	assert.Empty(t, c.adds, "not credited to the finished /first")
+
+	tr.Span(timed(serverSpan(tid(5), "/second"), 290, 400))
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /second", c.adds[0]["entry_api"])
+}
+
+func TestAPIDep_LateCallAfterWindowIsNotJoined(t *testing.T) {
+	tr, c, _, d := newTestTrackerWithDrops()
+	clk := withClock(tr)
+
+	tr.Span(timed(serverSpan(tid(6), "/checkout"), 100, 200))
+	clk.advance(apiDepFinishedTTL + time.Second)
+	tr.Span(timed(clientSpan(tid(6), "/inventory", "svc-b", true), 120, 150))
+	assert.Empty(t, c.adds)
+
+	clk.advance(apiDepPendingTTL)
+	tr.Span(serverSpan(tid(7), "/other")) // any span runs the expiry
+	assert.Equal(t, map[string]int64{"no_entry": 1}, droppedBy(d))
+}
+
+func TestAPIDep_CallsWithoutEntryAreCountedAsDropped(t *testing.T) {
+	tr, c, _, d := newTestTrackerWithDrops()
+	clk := withClock(tr)
+
+	tr.Span(clientSpan(tid(8), "/background", "svc-d", false))
+	tr.Span(clientSpan(tid(8), "/background", "svc-d", false))
+	clk.advance(apiDepPendingTTL)
+	tr.Span(clientSpan(tid(9), "/x", "h", true))
+
+	assert.Empty(t, c.adds)
+	assert.Equal(t, map[string]int64{"no_entry": 2}, droppedBy(d))
+}
+
+func TestAPIDep_PerRequestCapIsCounted(t *testing.T) {
+	tr, c, _, d := newTestTrackerWithDrops()
+	for i := 0; i <= apiDepMaxCallsPerTrace; i++ {
+		tr.Span(clientSpan(tid(10), "/x", "h", true))
+	}
+	tr.Span(serverSpan(tid(10), "/entry"))
+
+	assert.Len(t, c.adds, apiDepMaxCallsPerTrace)
+	assert.Equal(t, map[string]int64{"per_request_cap": 1}, droppedBy(d))
+}
+
+func TestAPIDep_EvictionIsCounted(t *testing.T) {
+	tr, _, _, d := newTestTrackerWithDrops()
+	for i := 0; i <= apiDepMaxPendingTraces; i++ {
+		tr.Span(clientSpan(tidN(i), "/x", "h", true))
+	}
+	assert.Equal(t, map[string]int64{"pending_evicted": 1}, droppedBy(d))
 }
 
 // keep the linter honest about the helper

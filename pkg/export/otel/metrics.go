@@ -873,7 +873,11 @@ func (mr *MetricsReporter) setupAPIDependencyMeter(m *Metrics, meter instrument.
 	if err != nil {
 		return fmt.Errorf("creating api dependency overflow counter: %w", err)
 	}
-	m.apiDep = newAPIDepTracker(m.ctx, counter, overflow)
+	dropped, err := meter.Int64Counter(APIDependencyDropped)
+	if err != nil {
+		return fmt.Errorf("creating api dependency dropped counter: %w", err)
+	}
+	m.apiDep = newAPIDepTracker(m.ctx, counter, overflow, dropped)
 	return nil
 }
 
