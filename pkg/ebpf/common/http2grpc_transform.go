@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -895,6 +896,8 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	}
 
 	if stream == nil || !stream.requestSeen {
+		slog.Debug("h2 request block not seen in order", "conn", connID, "stream", event.StreamId,
+			"type", event.Type, "streamKnown", stream != nil, "data", h2DebugHead(event.Data[:]))
 		type result struct {
 			span   request.Span
 			ignore bool
@@ -907,6 +910,8 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 		return r.span, r.ignore, r.err
 	}
 	if !stream.requestOK {
+		slog.Debug("h2 request block unparsed", "conn", connID, "stream", event.StreamId,
+			"type", event.Type, "data", h2DebugHead(event.Data[:]))
 		stream.request = h2RequestMeta{
 			path: "*",
 			grpc: response.grpc || h2c.protocol == GRPC || event.Ssl == 0,
@@ -936,7 +941,20 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 		event, cached.method, cached.path, cached.fullPath, peer, host, hostPort, status, protocol, cached.authority,
 	)
 	applyH2WireContext(&span, cached.tp, response.alias)
+	if cached.path == "*" {
+		slog.Debug("h2 path unresolved", "conn", connID, "stream", event.StreamId, "type", event.Type,
+			"requestOK", stream.requestOK, "data", h2DebugHead(event.Data[:]))
+	}
 	return span, false, nil
+}
+
+// h2DebugHead renders the start of a captured buffer for debug logs.
+func h2DebugHead(b []byte) string {
+	const n = 48
+	if len(b) > n {
+		b = b[:n]
+	}
+	return fmt.Sprintf("%x", b)
 }
 
 func ReadHTTP2HeaderEvent(parseContext *EBPFParseContext, record *ringbuf.Record, filter ServiceFilter) error {
