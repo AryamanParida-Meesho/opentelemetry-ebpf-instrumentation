@@ -114,7 +114,7 @@ type Decoder struct {
 // parsed, in the same goroutine as calls to Write, before Write returns.
 func NewDecoder(maxDynamicTableSize uint32, emitFunc func(f HeaderField)) *Decoder {
 	d := &Decoder{
-		emit:          emitFunc,
+		emit:        emitFunc,
 		emitEnabled: true,
 		firstField:  true,
 	}
@@ -386,6 +386,11 @@ const (
 	// entryOverhead is the fixed per-entry size of RFC 7541 section 4.1.
 	entryOverhead = 32
 )
+
+// DebugState reports the tracked table for debug logs.
+func (d *Decoder) DebugState() (entries int, size uint32, partial bool) {
+	return d.dynTab.table.len(), d.dynTab.size, d.partial
+}
 
 // MarkUnreliable records that part of this direction's header stream was never
 // observed. Every entry inserted before this point becomes unknown: the table

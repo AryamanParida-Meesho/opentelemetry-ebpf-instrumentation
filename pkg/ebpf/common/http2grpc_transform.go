@@ -814,7 +814,13 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 	switch event.Flags {
 	case EventTypeKHTTP2RequestHeaders:
 		stream.requestSeen = true
+		n0, _, p0 := h2c.hdec.DebugState()
 		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: *event})
+		n1, sz1, p1 := h2c.hdec.DebugState()
+		slog.Debug("h2 req block", "conn", connID, "stream", event.StreamId, "type", event.Type,
+			"len", event.Len, "path", span.Path, "ignore", ignore, "tp", tp.valid(),
+			"tbl", fmt.Sprintf("%d->%d/%d partial %t->%t", n0, n1, sz1, p0, p1),
+			"data", h2DebugHead(event.Data[:]))
 		if truncated {
 			h2c.hdec.MarkUnreliable()
 		}
@@ -836,7 +842,13 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 		}
 	case EventTypeKHTTP2ResponseHeaders:
 		stream.responseSeen = true
+		r0, _, rp0 := h2c.hdecRet.DebugState()
 		response := readResponseMeta(parseContext, connID, event, 0)
+		r1, rsz1, rp1 := h2c.hdecRet.DebugState()
+		slog.Debug("h2 resp block", "conn", connID, "stream", event.StreamId, "type", event.Type,
+			"len", event.Len, "status", response.status, "ok", response.ok, "alias", response.alias.IsValid(),
+			"tbl", fmt.Sprintf("%d->%d/%d partial %t->%t", r0, r1, rsz1, rp0, rp1),
+			"data", h2DebugHead(event.RetData[:]))
 		if truncated {
 			h2c.hdecRet.MarkUnreliable()
 		}
@@ -950,7 +962,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 
 // h2DebugHead renders the start of a captured buffer for debug logs.
 func h2DebugHead(b []byte) string {
-	const n = 48
+	const n = 96
 	if len(b) > n {
 		b = b[:n]
 	}
