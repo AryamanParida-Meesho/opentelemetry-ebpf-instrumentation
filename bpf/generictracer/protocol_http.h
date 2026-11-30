@@ -760,15 +760,15 @@ static __always_inline void record_traceresponse_alias(http_info_t *info,
 static __always_inline void scan_response_traceresponse(const call_protocol_args_t *args,
                                                         http_info_t *info,
                                                         bool use_bpf_loop) {
-    bpf_d_printk("tr-scan enter en=%d loop=%d type=%d",
-                 g_bpf_traceresponse_enabled,
-                 use_bpf_loop,
-                 info->type);
     if (!g_bpf_traceresponse_enabled || !use_bpf_loop) {
         return;
     }
 
     if (info->type != k_event_type_http_request) {
+        return;
+    }
+
+    if (valid_trace(info->alias_trace_id)) {
         return;
     }
 
@@ -782,7 +782,6 @@ static __always_inline void scan_response_traceresponse(const call_protocol_args
     bpf_probe_read(buf, buf_len, (void *)args->u_buf);
     buf[buf_len] = '\0';
 
-    bpf_d_printk("tr-scan read len=%d c0=%d c1=%d", buf_len, buf[0], buf[1]);
     const unsigned char *res = bpf_strstr_traceresponse_loop(buf, buf_len);
     if (res) {
         record_traceresponse_alias(info, res);
@@ -1283,6 +1282,12 @@ static __always_inline int __obi_protocol_http(struct pt_regs *ctx, bool use_bpf
     } else if (still_responding(info)) {
         info->end_monotime_ns = bpf_ktime_get_ns();
         info->resp_len += args->bytes_len;
+        // Meesho fork (alias patch): headers can span several response writes;
+        // keep looking for the echoed traceresponse while still in the header
+        // region and nothing was found yet.
+        if (info->resp_len < (u32)TRACE_BUF_SIZE * 8) {
+            scan_response_traceresponse(args, info, use_bpf_loop);
+        }
         http_send_large_buffer(ctx,
                                info,
                                &args->pid_conn,
