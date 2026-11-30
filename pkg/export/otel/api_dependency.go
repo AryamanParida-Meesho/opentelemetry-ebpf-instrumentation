@@ -69,6 +69,13 @@ type apiDepTracker struct {
 	fifo    []trace2.TraceID // insertion order for capped eviction
 	pairs   map[[2]string]struct{}
 
+	// entries remembers recently flushed entry spans so egress spans that are
+	// DELIVERED after their entry (pipeline ordering is not guaranteed) still
+	// join: on v3.44+, HTTP/1 server events can reach the metrics path before
+	// the client events of the calls they caused.
+	entries     map[trace2.TraceID]string
+	entriesFifo []trace2.TraceID
+
 	// cluster is the k8s cluster name, captured once from the first span's
 	// service metadata and emitted as a datapoint attribute so it survives
 	// Prometheus remote-write (resource attributes do not).
@@ -82,6 +89,7 @@ func newAPIDepTracker(ctx context.Context, counter, overflow instrument.Int64Cou
 		overfl:  overflow,
 		pending: map[trace2.TraceID]*apiDepPending{},
 		pairs:   map[[2]string]struct{}{},
+		entries: map[trace2.TraceID]string{},
 	}
 }
 
@@ -107,24 +115,36 @@ func (a *apiDepTracker) addEgress(span *request.Span) {
 		parented:   span.ParentSpanID.IsValid(),
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.cluster == "" {
 		a.cluster = span.Service.Metadata[attr.K8sClusterName]
 	}
-	p := a.pending[span.TraceID]
-	if p == nil {
-		if len(a.fifo) >= apiDepMaxPendingTraces {
-			// evict the oldest pending trace (its entry span never showed up)
-			oldest := a.fifo[0]
-			a.fifo = a.fifo[1:]
-			delete(a.pending, oldest)
+	cluster := a.cluster
+	// Entry already seen for this trace: the pipeline delivered the entry span
+	// first (delivery order is not guaranteed; on v3.44+ HTTP/1 server events
+	// can precede the client events of the calls they caused). Join now
+	// instead of buffering an egress that would never be flushed.
+	entry, entrySeen := a.entries[span.TraceID]
+	if !entrySeen {
+		p := a.pending[span.TraceID]
+		if p == nil {
+			if len(a.fifo) >= apiDepMaxPendingTraces {
+				// evict the oldest pending trace (its entry span never showed up)
+				oldest := a.fifo[0]
+				a.fifo = a.fifo[1:]
+				delete(a.pending, oldest)
+			}
+			p = &apiDepPending{traceID: span.TraceID}
+			a.pending[span.TraceID] = p
+			a.fifo = append(a.fifo, span.TraceID)
 		}
-		p = &apiDepPending{traceID: span.TraceID}
-		a.pending[span.TraceID] = p
-		a.fifo = append(a.fifo, span.TraceID)
+		if len(p.calls) < apiDepMaxCallsPerTrace {
+			p.calls = append(p.calls, call)
+		}
 	}
-	if len(p.calls) < apiDepMaxCallsPerTrace {
-		p.calls = append(p.calls, call)
+	a.mu.Unlock()
+
+	if entrySeen {
+		a.recordPair(entry, call, cluster)
 	}
 }
 
@@ -134,6 +154,18 @@ func (a *apiDepTracker) flushEntry(span *request.Span) {
 		a.cluster = span.Service.Metadata[attr.K8sClusterName]
 	}
 	cluster := a.cluster
+	entry := span.TraceName()
+	// Remember the entry so egress spans delivered after it still join
+	// (bounded: same cap and FIFO eviction scheme as pending traces).
+	if _, known := a.entries[span.TraceID]; !known {
+		if len(a.entriesFifo) >= apiDepMaxPendingTraces {
+			oldest := a.entriesFifo[0]
+			a.entriesFifo = a.entriesFifo[1:]
+			delete(a.entries, oldest)
+		}
+		a.entriesFifo = append(a.entriesFifo, span.TraceID)
+	}
+	a.entries[span.TraceID] = entry
 	p := a.pending[span.TraceID]
 	if p != nil {
 		delete(a.pending, span.TraceID)
@@ -153,7 +185,6 @@ func (a *apiDepTracker) flushEntry(span *request.Span) {
 	if p == nil || len(p.calls) == 0 {
 		return
 	}
-	entry := span.TraceName()
 	for _, c := range p.calls {
 		a.recordPair(entry, c, cluster)
 	}
