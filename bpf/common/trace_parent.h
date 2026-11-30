@@ -8,6 +8,7 @@
 #include <bpfcore/utils.h>
 
 #include <common/event_defs.h>
+#include <common/fd_socket.h>
 #include <common/lw_thread.h>
 #include <common/python_task.h>
 #include <common/runtime.h>
@@ -130,6 +131,10 @@ static __always_inline tp_info_pid_t *find_nodejs_parent_trace(const pid_connect
     const fd_key key = {.pid_tgid = pid_tgid, .fd = *node_parent_request_fd};
 
     const connection_info_t *conn = bpf_map_lookup_elem(&fd_to_connection, &key);
+
+    if (!conn) {
+        conn = connection_for_current_fd(*node_parent_request_fd);
+    }
 
     if (!conn) {
         return NULL;
