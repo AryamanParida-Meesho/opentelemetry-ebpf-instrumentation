@@ -105,10 +105,29 @@
       return orig.serverEmit.call(this, event, ...args);
     };
 
+    // An outgoing socket used outside any request is reported once with this
+    // value, so a mapping left by an earlier socket with the same fd number
+    // cannot credit it to an old request. Must match k_nodejs_no_request_fd in
+    // bpf/maps/nodejs_fd_map.h.
+    const noRequestFd = 9999;
+    const reportedNoRequest = Symbol('obi.reportedNoRequest');
+
+    function reportNoRequest(socket) {
+      const outFd = socket._handle && socket._handle.fd;
+      if (outFd == null || outFd < 0 || socket[reportedNoRequest] === outFd) {
+        return;
+      }
+      socket[reportedNoRequest] = outFd;
+      try {
+        fs.existsSync(`/dev/null/obi/${pad4(noRequestFd)}${pad4(outFd)}`);
+      } catch (_) {}
+    }
+
     function correlate(incomingFd, outFd, socket) {
       if (incomingFd < 0 || outFd < 0 || incomingFd === outFd) {
         return Promise.resolve();
       }
+      socket[reportedNoRequest] = undefined;
 
       if (debug_enabled) {
         const addr = socket.remoteAddress || 'unknown';
@@ -135,6 +154,8 @@
           const outFd = sock._handle && sock._handle.fd;
           correlate(store.incomingFd, outFd, sock);
         });
+      } else {
+        sock.once('connect', () => reportNoRequest(sock));
       }
 
       return result;
@@ -166,6 +187,8 @@
           }
         }
         correlate(store.incomingFd, outFd, this);
+      } else {
+        reportNoRequest(this);
       }
 
       return doWrite();

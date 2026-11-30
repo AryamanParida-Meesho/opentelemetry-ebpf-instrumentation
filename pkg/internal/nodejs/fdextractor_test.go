@@ -4,6 +4,9 @@
 package nodejs
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -307,4 +310,21 @@ func TestV8MachineryFollowsRuntimeGate(t *testing.T) {
 	require.NotEqual(t, -1, gateStart, "RT gate not found in fdextractor.js")
 	require.Contains(t, src[:gateStart], "orig.gcObserver.disconnect()",
 		"gc observer teardown must run outside the RT gate")
+}
+
+// TestNoRequestFdMatchesBPF pins the "socket used outside any request" value
+// the agent reports to k_nodejs_no_request_fd: a mismatch would make the BPF
+// parent lookup read it as a real request fd.
+func TestNoRequestFdMatchesBPF(t *testing.T) {
+	header, err := os.ReadFile(filepath.Join("..", "..", "..", "bpf", "maps", "nodejs_fd_map.h"))
+	require.NoError(t, err)
+
+	bpfValue := regexp.MustCompile(`k_nodejs_no_request_fd = (\d+)`).FindStringSubmatch(string(header))
+	require.Len(t, bpfValue, 2, "k_nodejs_no_request_fd not found in nodejs_fd_map.h")
+
+	jsValue := regexp.MustCompile(`const noRequestFd = (\d+);`).FindStringSubmatch(_extractorCode)
+	require.Len(t, jsValue, 2, "noRequestFd not found in fdextractor.js")
+
+	require.Equal(t, bpfValue[1], jsValue[1])
+	require.Len(t, jsValue[1], 4, "the fd is sent as 4 digits")
 }

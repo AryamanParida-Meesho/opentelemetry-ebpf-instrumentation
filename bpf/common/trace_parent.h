@@ -96,8 +96,13 @@ static __always_inline tp_info_pid_t *find_puma_parent_trace(u64 id) {
     return NULL;
 }
 
-static __always_inline tp_info_pid_t *
-find_nodejs_parent_trace(const pid_connection_info_t *p_conn, u16 orig_dport, u64 pid_tgid) {
+// reported is set when the Node.js agent reported which request, if any, the
+// client socket belongs to: its answer is then final, even when NULL.
+static __always_inline tp_info_pid_t *find_nodejs_parent_trace(const pid_connection_info_t *p_conn,
+                                                               u16 orig_dport,
+                                                               u64 pid_tgid,
+                                                               u8 *reported) {
+    *reported = 0;
     connection_info_part_t client_part = {};
     populate_ephemeral_info(&client_part, &p_conn->conn, orig_dport, p_conn->pid, FD_CLIENT);
     fd_info_t *fd_info = fd_info_for_conn(&client_part);
@@ -111,6 +116,12 @@ find_nodejs_parent_trace(const pid_connection_info_t *p_conn, u16 orig_dport, u6
     const s32 *node_parent_request_fd = bpf_map_lookup_elem(&nodejs_fd_map, &client_key);
 
     if (!node_parent_request_fd) {
+        return NULL;
+    }
+
+    *reported = 1;
+    if (*node_parent_request_fd == k_nodejs_no_request_fd) {
+        bpf_dbg_printk("client_fd=%d used outside any request", fd_info->fd);
         return NULL;
     }
 
@@ -214,7 +225,9 @@ find_python_parent_trace(const trace_key_t *t_key, u64 pid_tgid, u8 *allow_paren
     python_task_resolution_t owning_resolution = PYTHON_TASK_NOT_FOUND;
     tp_info_pid_t *server_tp =
         find_python_owning_server_trace(pid_tgid, task_ref, &owning_resolution);
-    if (owning_resolution == PYTHON_TASK_STALE && allow_parent_fallback) {
+    // The current task is known: if it belongs to no request (e.g. a
+    // background task), the request its thread served last is not its parent.
+    if (!server_tp && allow_parent_fallback) {
         *allow_parent_fallback = 0;
     }
     if (server_tp) {
@@ -309,9 +322,12 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
                                                         lw_thread_t lw_thread,
                                                         trace_key_t *t_key,
                                                         u16 orig_dport) {
-    tp_info_pid_t *node_tp = find_nodejs_parent_trace(p_conn, orig_dport, pid_tgid);
+    u8 node_reported = 0;
+    tp_info_pid_t *node_tp = find_nodejs_parent_trace(p_conn, orig_dport, pid_tgid, &node_reported);
 
-    if (node_tp) {
+    // a single Node.js thread serves every request, so the thread-based
+    // lookups below would pick whichever request it served last
+    if (node_tp || node_reported) {
         return node_tp;
     }
 
