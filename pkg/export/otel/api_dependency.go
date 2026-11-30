@@ -83,6 +83,7 @@ type apiDepPending struct {
 // apiDepFinished is an entry span that already flushed its buffered calls.
 type apiDepFinished struct {
 	entry      string
+	spanID     trace2.SpanID
 	start, end int64 // span monotonic timestamps
 	expires    time.Time
 }
@@ -172,13 +173,17 @@ func (a *apiDepTracker) addEgress(span *request.Span) {
 }
 
 // lateEntry returns the finished entry a call delivered after its entry span
-// belongs to: same trace, and the call ran inside the entry's time window, so
-// a later request of the same trace entering this service is not mistaken
-// for it.
+// belongs to: same trace, and either the call's parent is that entry span (a
+// call made after the response, e.g. fire-and-forget) or the call ran inside
+// the entry's time window. A later request of the same trace entering this
+// service has another span id and runs later, so it is not mistaken for it.
 func (a *apiDepTracker) lateEntry(span *request.Span, now time.Time) (string, bool) {
 	f, ok := a.finished[span.TraceID]
 	if !ok || now.After(f.expires) {
 		return "", false
+	}
+	if f.spanID.IsValid() && span.ParentSpanID == f.spanID {
+		return f.entry, true
 	}
 	if span.Start < f.start || span.End > f.end {
 		return "", false
@@ -266,7 +271,7 @@ func (a *apiDepTracker) rememberFinished(span *request.Span, entry string, now t
 		a.forgetOldestFinished()
 	}
 	expires := now.Add(apiDepFinishedTTL)
-	a.finished[span.TraceID] = apiDepFinished{entry: entry, start: span.Start, end: span.End, expires: expires}
+	a.finished[span.TraceID] = apiDepFinished{entry: entry, spanID: span.SpanID, start: span.Start, end: span.End, expires: expires}
 	a.finishOrder = append(a.finishOrder, apiDepQueued{traceID: span.TraceID, at: expires})
 }
 

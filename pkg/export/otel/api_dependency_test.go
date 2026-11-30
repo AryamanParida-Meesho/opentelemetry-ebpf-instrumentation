@@ -202,10 +202,14 @@ func TestAPIDep_LaterRequestOfSameTraceIsNotMistaken(t *testing.T) {
 
 	tr.Span(timed(serverSpan(tid(5), "/first"), 100, 200))
 	// same trace enters the service again; its call runs after /first ended
-	tr.Span(timed(clientSpan(tid(5), "/stock", "svc-c", true), 300, 350))
+	call := timed(clientSpan(tid(5), "/stock", "svc-c", true), 300, 350)
+	call.ParentSpanID = sid(8)
+	tr.Span(call)
 	assert.Empty(t, c.adds, "not credited to the finished /first")
 
-	tr.Span(timed(serverSpan(tid(5), "/second"), 290, 400))
+	second := timed(serverSpan(tid(5), "/second"), 290, 400)
+	second.SpanID = sid(8)
+	tr.Span(second)
 	require.Len(t, c.adds, 1)
 	assert.Equal(t, "POST /second", c.adds[0]["entry_api"])
 }
@@ -254,6 +258,21 @@ func TestAPIDep_EvictionIsCounted(t *testing.T) {
 		tr.Span(clientSpan(tidN(i), "/x", "h", true))
 	}
 	assert.Equal(t, map[string]int64{"pending_evicted": 1}, droppedBy(d))
+}
+
+func TestAPIDep_CallAfterResponseJoinsItsParentEntry(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	withClock(tr)
+
+	entry := timed(serverSpan(tid(11), "/fire"), 100, 200)
+	tr.Span(entry)
+	// fire-and-forget: runs after the response, its parent is the entry span
+	call := timed(clientSpan(tid(11), "/audit", "svc-e", true), 250, 300)
+	call.ParentSpanID = entry.SpanID
+	tr.Span(call)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /fire", c.adds[0]["entry_api"])
 }
 
 // keep the linter honest about the helper
