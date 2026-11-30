@@ -171,3 +171,59 @@ func TestParseW3CValue(t *testing.T) {
 		assert.False(t, ok, bad)
 	}
 }
+
+// rawLiteral encodes a literal-with-incremental-indexing field with a new name
+// and no Huffman coding, as Netty sends values shorter than 512 bytes.
+func rawLiteral(name, value string) []byte {
+	b := []byte{0x40, byte(len(name))}
+	b = append(b, name...)
+	b = append(b, byte(len(value)))
+	return append(b, value...)
+}
+
+// grpc-java (Netty) trailers carrying the traceresponse take 80 bytes on the
+// wire: the whole frame must be captured for the alias to be read.
+func TestH2ServerSpanAliasesRawNettyTrailers(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	reqEnc := &h2ConnEncoder{}
+	reqEnc.enc = hpack.NewEncoder(&reqEnc.buf)
+
+	fields := requestFields(pathA, "")
+	ev := kernelEvent(reqEnc.frame(t, fields[:len(fields)-2]), nil, 81, 1, request.EventTypeHTTP, true)
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+
+	block := append(rawLiteral("traceresponse", w3c(7)), rawLiteral("grpc-status", "0")...)
+	trailers := makeHeadersFrame(t, block)
+	require.Greater(t, len(trailers), 64, "the frame that overflowed the old capture")
+	require.LessOrEqual(t, len(trailers), len(BPFHTTP2Info{}.RetData))
+
+	resp := kernelEvent(nil, trailers, 81, 1, request.EventTypeHTTP, false)
+	observeH2Headers(t, parseContext, resp, EventTypeKHTTP2ResponseHeaders)
+
+	span := completeH2(t, parseContext, ev)
+	assert.Equal(t, w3cTrace(7), span.AliasTraceID)
+	assert.Zero(t, span.Status)
+}
+
+// A stream completed without its header block having been observed in order
+// is decoded on the side: the tracked table keeps resolving later streams.
+func TestH2OutOfOrderStreamKeepsTrackedTable(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	first := kernelEvent(enc.frame(t, requestFields(pathA, w3c(1))), nil, 82, 1, request.EventTypeHTTPClient, true)
+	observeH2Headers(t, parseContext, first, EventTypeKHTTP2RequestHeaders)
+	require.Equal(t, pathA, completeH2(t, parseContext, first).Path)
+
+	// stream 3's header event is observed only after its completion arrives
+	late := kernelEvent(enc.frame(t, requestFields(pathA, w3c(2))), nil, 82, 3, request.EventTypeHTTPClient, false)
+	completeH2(t, parseContext, late)
+	observeH2Headers(t, parseContext, late, EventTypeKHTTP2RequestHeaders)
+
+	next := kernelEvent(enc.frame(t, requestFields(pathA, w3c(3))), nil, 82, 5, request.EventTypeHTTPClient, false)
+	observeH2Headers(t, parseContext, next, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, next)
+	assert.Equal(t, pathA, span.Path, "the table still resolves the indexed :path")
+	assert.Equal(t, w3cTrace(3), span.TraceID)
+}

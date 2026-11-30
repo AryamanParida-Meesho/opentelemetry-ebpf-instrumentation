@@ -170,6 +170,14 @@ http2_poison_hpack(http2_conn_stream_t *stream, http2_grpc_request_t *info, u8 f
     }
 }
 
+// Reads a response capture in halves: past the end of the user buffer a fault
+// then loses only the second half, not the frame the first half holds.
+static __always_inline void h2_read_ret_data(unsigned char *dst, const void *src) {
+    enum { k_half = k_kprobes_http2_ret_buf_size / 2 };
+    bpf_probe_read(dst, k_half, src);
+    bpf_probe_read(dst + k_half, k_half, (const unsigned char *)src + k_half);
+}
+
 static __always_inline u8 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
                                                  const frame_header_t *frame,
                                                  u8 event_type) {
@@ -208,7 +216,7 @@ static __always_inline u8 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
     if (event_type == k_event_type_k_http2_request_headers) {
         bpf_probe_read(event->data, sizeof(event->data), buf);
     } else {
-        bpf_probe_read(event->ret_data, sizeof(event->ret_data), buf);
+        h2_read_ret_data(event->ret_data, buf);
     }
     bpf_ringbuf_submit(event, get_flags());
     return 1;
@@ -403,7 +411,7 @@ http2_grpc_end(http2_conn_stream_t *stream, http2_grpc_request_t *prev_info, voi
 
         http2_grpc_request_t *trace = events_ringbuf_reserve(sizeof(*trace), 0);
         if (trace) {
-            bpf_probe_read(prev_info->ret_data, k_kprobes_http2_ret_buf_size, u_buf);
+            h2_read_ret_data(prev_info->ret_data, u_buf);
             __builtin_memcpy(trace, prev_info, sizeof(http2_grpc_request_t));
             bpf_ringbuf_submit(trace, get_flags());
         }

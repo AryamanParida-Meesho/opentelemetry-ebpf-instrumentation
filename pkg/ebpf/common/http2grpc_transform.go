@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"regexp"
 	"strconv"
@@ -132,6 +133,7 @@ func getOrInitH2ConnWithTrust(activeGRPCConnections *lru.Cache[uint64, *h2Connec
 			completed: map[uint32]struct{}{},
 		}
 		if connID != 0 && !trustedNew {
+			slog.Debug("h2 hpack reset", "reason", "connection seen mid-life", "conn", connID)
 			v.hdec.MarkUnreliable()
 			v.hdecRet.MarkUnreliable()
 		}
@@ -705,11 +707,30 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 // kernel reports a gap in the header stream it has not reported before.
 func markH2DecodersUnreliable(h2c *h2Connection, event *BPFHTTP2Info) {
 	if hpackGapSince(&h2c.reqGen, event.ReqHpackGen, event.HpackFlags&h2HpackRequestUnreliable != 0) {
+		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "request", "conn", event.NewConnId, "gen", event.ReqHpackGen)
 		h2c.hdec.MarkUnreliable()
 	}
 	if hpackGapSince(&h2c.respGen, event.RespHpackGen, event.HpackFlags&h2HpackResponseUnreliable != 0) {
+		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "response", "conn", event.NewConnId, "gen", event.RespHpackGen)
 		h2c.hdecRet.MarkUnreliable()
 	}
+}
+
+// decodeOutOfOrder runs decode against throwaway decoders. A block taken outside
+// the in-order header stream must neither resolve against the tracked tables
+// nor change them; a header block that was lost outright is reported by the
+// kernel as a gap instead.
+func decodeOutOfOrder[T any](h2c *h2Connection, decode func() T) T {
+	hdec, hdecRet := h2c.hdec, h2c.hdecRet
+	h2c.hdec, h2c.hdecRet = scratchH2Decoder(), scratchH2Decoder()
+	defer func() { h2c.hdec, h2c.hdecRet = hdec, hdecRet }()
+	return decode()
+}
+
+func scratchH2Decoder() *bhpack.Decoder {
+	d := bhpack.NewDecoder(initialHeaderTableSize, nil)
+	d.MarkUnreliable()
+	return d
 }
 
 // hpackGapSince reports whether gen is a poisoning generation newer than the last
@@ -732,10 +753,11 @@ func hpackGapSince(last *uint8, gen uint8, flagged bool) bool {
 func getOrInitH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
 	stream := h2c.streams[streamID]
 	if stream == nil {
+		// dropping stream bookkeeping leaves the HPACK tables in sync: they only
+		// depend on every header block being decoded in order
 		if len(h2c.streams) >= maxPendingH2Streams {
+			slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
 			clear(h2c.streams)
-			h2c.hdec.MarkUnreliable()
-			h2c.hdecRet.MarkUnreliable()
 		}
 		stream = &h2StreamMeta{}
 		h2c.streams[streamID] = stream
@@ -776,7 +798,17 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 	// The fields before the cut of a truncated block still decode in order, but
 	// the insertions after it are unseen, so tracking restarts after the block.
 	truncated := !capturedHeaderBlockComplete(h2HeaderCapture(event))
-	stream := getOrInitH2Stream(h2c, event.StreamId)
+	if truncated {
+		slog.Debug("h2 hpack reset", "reason", "truncated block", "flags", event.Flags, "conn", connID, "len", event.Len)
+	}
+	var stream *h2StreamMeta
+	if _, done := h2c.completed[event.StreamId]; done {
+		// a late header block of a finished stream: decode it to keep the tables
+		// in sync, but keep nothing for a stream that will not complete again
+		stream = &h2StreamMeta{}
+	} else {
+		stream = getOrInitH2Stream(h2c, event.StreamId)
+	}
 
 	switch event.Flags {
 	case EventTypeKHTTP2RequestHeaders:
@@ -857,18 +889,22 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	if stream != nil && stream.responseSeen {
 		response = stream.response
 	} else {
-		// decoded outside the in-order header stream: neither its lookups nor its
-		// insertions line up with the tracked table
-		h2c.hdecRet.MarkUnreliable()
-		response = readResponseMeta(parseContext, connID, event, event.StreamId)
-		h2c.hdecRet.MarkUnreliable()
+		response = decodeOutOfOrder(h2c, func() h2ResponseMeta {
+			return readResponseMeta(parseContext, connID, event, event.StreamId)
+		})
 	}
 
 	if stream == nil || !stream.requestSeen {
-		h2c.hdec.MarkUnreliable()
-		span, ignore, err := http2EventToSpan(parseContext, &pendingH2Event{event: *event, response: response})
-		h2c.hdec.MarkUnreliable()
-		return span, ignore, err
+		type result struct {
+			span   request.Span
+			ignore bool
+			err    error
+		}
+		r := decodeOutOfOrder(h2c, func() result {
+			span, ignore, err := http2EventToSpan(parseContext, &pendingH2Event{event: *event, response: response})
+			return result{span, ignore, err}
+		})
+		return r.span, r.ignore, r.err
 	}
 	if !stream.requestOK {
 		stream.request = h2RequestMeta{
