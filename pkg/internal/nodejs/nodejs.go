@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	gopsnet "github.com/shirou/gopsutil/v4/net"
 	"golang.org/x/sys/unix"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app/svc"
@@ -151,19 +152,86 @@ func (i *NodeInjector) attachAgent(ctx context.Context, target InjectionTarget, 
 		return nil
 	}
 
+	if err := waitInspectorPortFree(ctx, pid); err != nil {
+		return err
+	}
+
 	if err := sendSIGUSR1(target.Process); err != nil {
 		return fmt.Errorf("error enabling node inspector: %w", err)
 	}
 
 	return netns.WithNetNS(pid, func() error {
-		conn, err := connectWait("127.0.0.1", 9229, 5*time.Second, 200*time.Millisecond)
+		conn, err := connectWait("127.0.0.1", inspectorPort, 5*time.Second, 200*time.Millisecond)
 		if err != nil {
 			return fmt.Errorf("failed to connect to inspector after SIGUSR1: %w", err)
+		}
+		if !ownsInspector(pid) {
+			conn.Close()
+			return fmt.Errorf("inspector port %d is not the target's after SIGUSR1", inspectorPort)
 		}
 
 		// SIGUSR1 opened this port, so this injection closes it again.
 		return i.injectViaConn(conn, true)
 	})
+}
+
+// inspectorPort is the port a Node.js inspector opened by SIGUSR1 listens on.
+// Every process of a pod shares its network namespace, so this one port can
+// only be held by one Node.js process at a time (e.g. a cluster primary or the
+// previous worker injected), and a listener on it may not be the target.
+const inspectorPort = 9229
+
+// inspectorPortFreeWait bounds how long an injection waits for another
+// process of the same pod to release the inspector port.
+const (
+	inspectorPortFreeWait     = 10 * time.Second
+	inspectorPortPollInterval = 200 * time.Millisecond
+)
+
+// ownsInspector reports whether pid itself listens on the inspector port.
+// Overridden in tests.
+var ownsInspector = func(pid int) bool {
+	conns, err := gopsnet.ConnectionsPid("tcp", int32(pid))
+	if err != nil {
+		return false
+	}
+	for _, c := range conns {
+		if c.Laddr.Port == inspectorPort && c.Status == "LISTEN" {
+			return true
+		}
+	}
+	return false
+}
+
+// waitInspectorPortFree waits until nothing listens on the inspector port in
+// pid's network namespace, so that the inspector SIGUSR1 opens can bind it.
+func waitInspectorPortFree(ctx context.Context, pid int) error {
+	deadline := time.Now().Add(inspectorPortFreeWait)
+	for {
+		busy := false
+		err := netns.WithNetNS(pid, func() error {
+			conn, err := connect("127.0.0.1", inspectorPort)
+			if err == nil {
+				busy = true
+				conn.Close()
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if !busy {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("inspector port %d is held by another process in the same network namespace", inspectorPort)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(inspectorPortPollInterval):
+		}
+	}
 }
 
 // injectViaOpenInspector handles the case of an inspector already listening,
@@ -173,15 +241,18 @@ func (i *NodeInjector) attachAgent(ctx context.Context, target InjectionTarget, 
 // The port was the application's before OBI connected, so it is left open.
 func (i *NodeInjector) injectViaOpenInspector(pid int) (bool, error) {
 	injected := false
+	if !ownsInspector(pid) {
+		return false, nil
+	}
 
 	err := netns.WithNetNS(pid, func() error {
-		conn, err := connect("127.0.0.1", 9229)
+		conn, err := connect("127.0.0.1", inspectorPort)
 		if err != nil {
 			return nil
 		}
 
 		// Validate this is actually a Node.js inspector, not some other
-		// service that happens to listen on port 9229.
+		// service that happens to listen on the inspector port.
 		if !i.isNodeInspector(conn) {
 			conn.Close()
 			return nil

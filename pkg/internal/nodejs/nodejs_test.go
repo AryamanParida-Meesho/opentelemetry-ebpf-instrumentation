@@ -4,8 +4,11 @@
 package nodejs
 
 import (
+	"log/slog"
+	"os"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app/svc"
@@ -37,4 +40,18 @@ func TestAcceptsSkipsDeno(t *testing.T) {
 	require.True(t, injector.Enabled())
 	require.False(t, injector.Accepts(&ebpf.Instrumentable{Type: svc.InstrumentableDeno}))
 	require.True(t, injector.Accepts(&ebpf.Instrumentable{Type: svc.InstrumentableNodejs}))
+}
+
+// In a pod, another Node.js process (e.g. a cluster primary) may hold the
+// inspector port: its inspector must not be used to inject the target.
+func TestInjectViaOpenInspector_SkipsAnotherProcessInspector(t *testing.T) {
+	orig := ownsInspector
+	ownsInspector = func(int) bool { return false }
+	t.Cleanup(func() { ownsInspector = orig })
+
+	i := &NodeInjector{log: slog.Default(), cfg: &obi.Config{}}
+	injected, err := i.injectViaOpenInspector(os.Getpid())
+
+	require.NoError(t, err)
+	assert.False(t, injected)
 }
