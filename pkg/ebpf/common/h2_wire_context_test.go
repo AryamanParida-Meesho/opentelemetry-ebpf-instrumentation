@@ -227,3 +227,29 @@ func TestH2OutOfOrderStreamKeepsTrackedTable(t *testing.T) {
 	assert.Equal(t, pathA, span.Path, "the table still resolves the indexed :path")
 	assert.Equal(t, w3cTrace(3), span.TraceID)
 }
+
+// The kernel can lose a client stream by the time its trailers arrive and label
+// the trailers block a request. Decoding it with the request table would insert
+// the traceresponse there and break every later :path lookup.
+func TestH2TrailersLabelledRequestKeepRequestTableInSync(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	reqEnc := &h2ConnEncoder{}
+	reqEnc.enc = hpack.NewEncoder(&reqEnc.buf)
+	respEnc := &h2ConnEncoder{}
+	respEnc.enc = hpack.NewEncoder(&respEnc.buf)
+
+	for i := 0; i < 40; i++ {
+		stream := uint32(2*i + 1)
+		ev := kernelEvent(reqEnc.frame(t, requestFields(pathA, w3c(i))), nil, 83, stream, request.EventTypeHTTPClient, i == 0)
+		observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+		span := completeH2(t, parseContext, ev)
+		require.Equal(t, pathA, span.Path, "call %d", i)
+
+		trailers := respEnc.frame(t, []hpack.HeaderField{
+			{Name: "traceresponse", Value: w3c(500 + i)},
+			{Name: "grpc-status", Value: "0"},
+		})
+		mislabelled := kernelEvent(trailers, nil, 83, stream, request.EventTypeHTTP, false)
+		observeH2Headers(t, parseContext, mislabelled, EventTypeKHTTP2RequestHeaders)
+	}
+}

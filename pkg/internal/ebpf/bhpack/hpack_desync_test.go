@@ -123,3 +123,24 @@ func tpValue(i int) string {
 	}
 	return string(b)
 }
+
+func TestPeekFirstFieldTellsRequestsFromTrailers(t *testing.T) {
+	var buf bytes.Buffer
+	enc := hpack.NewEncoder(&buf)
+	d := NewDecoder(4096, nil)
+
+	req := encodeFields(t, enc, &buf, hpack.HeaderField{Name: ":method", Value: "POST"}, hpack.HeaderField{Name: ":path", Value: "/a.B/C"})
+	n, _, ok := d.PeekFirstField(req)
+	require.True(t, ok)
+	assert.Equal(t, ":method", n)
+
+	tr := encodeFields(t, enc, &buf, hpack.HeaderField{Name: "traceresponse", Value: tpValue(1)}, hpack.HeaderField{Name: "grpc-status", Value: "0"})
+	n, v, ok := d.PeekFirstField(tr)
+	require.True(t, ok)
+	assert.Equal(t, "traceresponse", n)
+	assert.Equal(t, tpValue(1), v)
+
+	// peeking leaves the table untouched
+	entries, _, _ := d.DebugState()
+	assert.Zero(t, entries)
+}

@@ -600,3 +600,69 @@ func (d *Decoder) decodeString(u undecodedString) (string, error) {
 	bufPool.Put(buf)
 	return s, err
 }
+
+// PeekFirstField reports the first header field of block without changing the
+// decoder: its name (empty when it references an entry this decoder does not
+// track) and, for a literal, its value. Pseudo-headers must open a block, so
+// the first field tells a request block from a response or trailers block.
+func (d *Decoder) PeekFirstField(block []byte) (name, value string, ok bool) {
+	const (
+		sizeUpdateMask = 0xe0
+		sizeUpdate     = 0x20
+	)
+	p := block
+	for len(p) > 0 && p[0]&sizeUpdateMask == sizeUpdate {
+		var err error
+		if _, p, err = readVarInt(5, p); err != nil {
+			return "", "", false
+		}
+	}
+	if len(p) == 0 {
+		return "", "", false
+	}
+
+	b := p[0]
+	if b&0x80 != 0 {
+		idx, _, err := readVarInt(7, p)
+		if err != nil {
+			return "", "", false
+		}
+		hf, found := d.at(idx)
+		if !found {
+			return "", "", true
+		}
+		return hf.Name, hf.Value, true
+	}
+
+	prefix := byte(4)
+	if b&0xc0 == 0x40 {
+		prefix = 6
+	}
+	nameIdx, rest, err := readVarInt(prefix, p)
+	if err != nil {
+		return "", "", false
+	}
+	if nameIdx > 0 {
+		if hf, found := d.at(nameIdx); found {
+			name = hf.Name
+		}
+	} else {
+		u, r, err := d.readString(rest)
+		if err != nil {
+			return "", "", false
+		}
+		if name, err = d.decodeString(u); err != nil {
+			return "", "", false
+		}
+		rest = r
+	}
+	u, _, err := d.readString(rest)
+	if err != nil {
+		return name, "", true
+	}
+	value, err = d.decodeString(u)
+	if err != nil {
+		return name, "", true
+	}
+	return name, value, true
+}

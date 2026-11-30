@@ -6,8 +6,8 @@ package ebpfcommon // import "go.opentelemetry.io/obi/pkg/ebpf/common"
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -69,6 +69,10 @@ type h2Connection struct {
 	// last HPACK poisoning generations the kernel reported per direction
 	reqGen  uint8
 	respGen uint8
+	// event type of this connection's request blocks, learnt from blocks that
+	// open with a request pseudo-header
+	reqType      uint8
+	reqTypeKnown bool
 }
 
 type h2ResponseMeta struct {
@@ -592,7 +596,11 @@ func readResponseMeta(parseContext *EBPFParseContext, connID uint64, event *BPFH
 	if event.Flags == EventTypeKHTTP2ResponseHeaders && event.Len >= 0 && event.Len < int32(bLen) {
 		bLen = int(event.Len)
 	}
-	retFramer := byteFramer(truncateCapturedFrame(event.RetData[:bLen]))
+	return readResponseMetaBuf(parseContext, connID, event.RetData[:bLen], streamID)
+}
+
+func readResponseMetaBuf(parseContext *EBPFParseContext, connID uint64, buf []byte, streamID uint32) h2ResponseMeta {
+	retFramer := byteFramer(truncateCapturedFrame(buf))
 	for {
 		frame, err := retFramer.ReadFrame()
 		if err != nil {
@@ -811,16 +819,21 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 		stream = getOrInitH2Stream(h2c, event.StreamId)
 	}
 
-	switch event.Flags {
+	flags := event.Flags
+	responseBuf := event.RetData[:]
+	if flags == EventTypeKHTTP2RequestHeaders && h2RequestCaptureIsResponse(h2c, event) {
+		// The kernel took a response block for a request (it lost the stream, e.g.
+		// at trailers). Decoding it with the request table would insert response
+		// fields there and shift every later index: route it to the response side.
+		slog.Debug("h2 response block labelled request", "conn", connID, "stream", event.StreamId)
+		flags = EventTypeKHTTP2ResponseHeaders
+		responseBuf = h2HeaderCapture(event)
+	}
+
+	switch flags {
 	case EventTypeKHTTP2RequestHeaders:
 		stream.requestSeen = true
-		n0, _, p0 := h2c.hdec.DebugState()
 		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: *event})
-		n1, sz1, p1 := h2c.hdec.DebugState()
-		slog.Debug("h2 req block", "conn", connID, "stream", event.StreamId, "type", event.Type,
-			"len", event.Len, "path", span.Path, "ignore", ignore, "tp", tp.valid(),
-			"tbl", fmt.Sprintf("%d->%d/%d partial %t->%t", n0, n1, sz1, p0, p1),
-			"data", h2DebugHead(event.Data[:]))
 		if truncated {
 			h2c.hdec.MarkUnreliable()
 		}
@@ -842,13 +855,7 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 		}
 	case EventTypeKHTTP2ResponseHeaders:
 		stream.responseSeen = true
-		r0, _, rp0 := h2c.hdecRet.DebugState()
-		response := readResponseMeta(parseContext, connID, event, 0)
-		r1, rsz1, rp1 := h2c.hdecRet.DebugState()
-		slog.Debug("h2 resp block", "conn", connID, "stream", event.StreamId, "type", event.Type,
-			"len", event.Len, "status", response.status, "ok", response.ok, "alias", response.alias.IsValid(),
-			"tbl", fmt.Sprintf("%d->%d/%d partial %t->%t", r0, r1, rsz1, rp0, rp1),
-			"data", h2DebugHead(event.RetData[:]))
+		response := readResponseMetaBuf(parseContext, connID, h2ResponseCapture(event, responseBuf), 0)
 		if truncated {
 			h2c.hdecRet.MarkUnreliable()
 		}
@@ -960,13 +967,17 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	return span, false, nil
 }
 
-// h2DebugHead renders the start of a captured buffer for debug logs.
-func h2DebugHead(b []byte) string {
+// h2DebugHead renders the start of a captured buffer in debug logs. It is a
+// LogValuer, so nothing is formatted unless the record is actually logged.
+type h2DebugHead []byte
+
+func (h h2DebugHead) LogValue() slog.Value {
 	const n = 96
+	b := []byte(h)
 	if len(b) > n {
 		b = b[:n]
 	}
-	return fmt.Sprintf("%x", b)
+	return slog.StringValue(hex.EncodeToString(b))
 }
 
 func ReadHTTP2HeaderEvent(parseContext *EBPFParseContext, record *ringbuf.Record, filter ServiceFilter) error {
@@ -1188,5 +1199,70 @@ func isHTTP2(data *largebuf.LargeBuffer, eventLen int) bool {
 		}
 	}
 
+	return false
+}
+
+// h2ResponseCapture bounds a response header capture by the event length.
+func h2ResponseCapture(event *BPFHTTP2Info, buf []byte) []byte {
+	if event.Len >= 0 && event.Len < int32(len(buf)) {
+		return buf[:event.Len]
+	}
+	return buf
+}
+
+type h2Opening int
+
+const (
+	h2OpensUnknown  h2Opening = iota
+	h2OpensRequest            // a request pseudo-header
+	h2OpensStatus             // :status, a response
+	h2OpensTrailers           // a regular header: trailers of either side
+)
+
+// h2CaptureOpening classifies the first field of a captured header block without
+// changing the decoder. Pseudo-headers must open a block, so the first field
+// tells a request from a response; a regular header opens trailers only. A
+// W3C-shaped value under a name this decoder cannot resolve is a traceresponse.
+func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
+	frame, err := byteFramer(truncateCapturedFrame(capture)).ReadFrame()
+	if err != nil {
+		return h2OpensUnknown
+	}
+	headers, ok := frame.(*http2.HeadersFrame)
+	if !ok {
+		return h2OpensUnknown
+	}
+	name, value, ok := dec.PeekFirstField(headers.HeaderBlockFragment())
+	switch {
+	case !ok:
+		return h2OpensUnknown
+	case name == ":status":
+		return h2OpensStatus
+	case strings.HasPrefix(name, ":"):
+		return h2OpensRequest
+	case name != "":
+		return h2OpensTrailers
+	}
+	if _, w3c := parseW3CValue(value); w3c {
+		return h2OpensTrailers
+	}
+	return h2OpensUnknown
+}
+
+// h2RequestCaptureIsResponse reports whether a block the kernel labelled a
+// request belongs to the response side. Response blocks open with :status.
+// Trailers open with a regular header on either side; they are the response's
+// when the kernel gave them the other side's event type, as it does when it
+// lost the stream before its trailers arrived.
+func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info) bool {
+	switch h2CaptureOpening(h2c.hdec, h2HeaderCapture(event)) {
+	case h2OpensRequest:
+		h2c.reqType, h2c.reqTypeKnown = event.Type, true
+		return false
+	case h2OpensStatus:
+		return true
+	case h2OpensTrailers:
+		return h2c.reqTypeKnown && event.Type != h2c.reqType
+	}
 	return false
 }
