@@ -151,3 +151,62 @@ func TestAPIDep_InvalidTraceIgnored(t *testing.T) {
 
 // keep the linter honest about the helper
 var _ = attrsOf
+
+func serverSpanWithAlias(own, alias trace2.TraceID, name string) *request.Span {
+	s := serverSpan(own, name)
+	s.AliasTraceID = alias
+	return s
+}
+
+func TestAPIDep_AliasJoinsEgressDeliveredFirst(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	// agent-stamped call carries the app's trace id; a same-thread DB call
+	// inherited beyla's own server id
+	tr.Span(clientSpan(tid(20), "/work", "svc-b", false))
+	tr.Span(clientSpan(tid(10), "/db", "mysql", false))
+	assert.Empty(t, c.adds)
+
+	tr.Span(serverSpanWithAlias(tid(10), tid(20), "/work"))
+	require.Len(t, c.adds, 2)
+	byDst := map[string]map[string]string{}
+	for _, a := range c.adds {
+		byDst[a["dst_api"]] = a
+	}
+	assert.Equal(t, "alias", byDst["GET /work"]["parented"])
+	assert.Equal(t, "POST /work", byDst["GET /work"]["entry_api"])
+	assert.Equal(t, "inferred", byDst["GET /db"]["parented"])
+}
+
+func TestAPIDep_AliasJoinsEgressDeliveredLate(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	tr.Span(serverSpanWithAlias(tid(11), tid(21), "/work"))
+	assert.Empty(t, c.adds)
+
+	tr.Span(clientSpan(tid(21), "/work", "svc-b", false))
+	tr.Span(clientSpan(tid(11), "/db", "mysql", true))
+	require.Len(t, c.adds, 2)
+	assert.Equal(t, "alias", c.adds[0]["parented"])
+	assert.Equal(t, "GET /work", c.adds[0]["dst_api"])
+	assert.Equal(t, "w3c", c.adds[1]["parented"])
+	assert.Equal(t, "GET /db", c.adds[1]["dst_api"])
+}
+
+func TestAPIDep_AliasCountsEachCallOnce(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	tr.Span(clientSpan(tid(22), "/work", "svc-b", false))
+	tr.Span(serverSpanWithAlias(tid(12), tid(22), "/work"))
+	tr.Span(clientSpan(tid(22), "/work", "svc-b", false)) // second call, delivered late
+	assert.Len(t, c.adds, 2, "one count per egress call, whichever side arrives first")
+}
+
+func TestAPIDep_NoAliasKeepsExistingLabels(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	tr.Span(clientSpan(tid(13), "/x", "svc-x", true))
+	tr.Span(serverSpan(tid(13), "/entry"))
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "w3c", c.adds[0]["parented"])
+}

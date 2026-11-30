@@ -51,6 +51,13 @@ type apiDepCall struct {
 	parented   bool
 }
 
+// apiDepEntry is a flushed entry span remembered for late egress. viaAlias marks
+// the id it is stored under as the app-echoed alias rather than the span's own id.
+type apiDepEntry struct {
+	api      string
+	viaAlias bool
+}
+
 type apiDepPending struct {
 	traceID trace2.TraceID
 	calls   []apiDepCall
@@ -73,7 +80,7 @@ type apiDepTracker struct {
 	// DELIVERED after their entry (pipeline ordering is not guaranteed) still
 	// join: on v3.44+, HTTP/1 server events can reach the metrics path before
 	// the client events of the calls they caused.
-	entries     map[trace2.TraceID]string
+	entries     map[trace2.TraceID]apiDepEntry
 	entriesFifo []trace2.TraceID
 
 	// cluster is the k8s cluster name, captured once from the first span's
@@ -89,7 +96,7 @@ func newAPIDepTracker(ctx context.Context, counter, overflow instrument.Int64Cou
 		overfl:  overflow,
 		pending: map[trace2.TraceID]*apiDepPending{},
 		pairs:   map[[2]string]struct{}{},
-		entries: map[trace2.TraceID]string{},
+		entries: map[trace2.TraceID]apiDepEntry{},
 	}
 }
 
@@ -144,7 +151,7 @@ func (a *apiDepTracker) addEgress(span *request.Span) {
 	a.mu.Unlock()
 
 	if entrySeen {
-		a.recordPair(entry, call, cluster)
+		a.recordPair(entry.api, call, cluster, entry.viaAlias)
 	}
 }
 
@@ -157,12 +164,12 @@ func (a *apiDepTracker) flushEntry(span *request.Span) {
 	entry := span.TraceName()
 	// Remember the entry so egress spans delivered after it still join
 	// (bounded: same cap and FIFO eviction scheme as pending traces).
-	a.rememberEntryLocked(span.TraceID, entry)
+	a.rememberEntryLocked(span.TraceID, apiDepEntry{api: entry})
 	// Alias patch: the app echoed its own trace id for this request, so its
 	// egress calls may carry either id — join under both.
 	var pAlias *apiDepPending
 	if span.AliasTraceID.IsValid() {
-		a.rememberEntryLocked(span.AliasTraceID, entry)
+		a.rememberEntryLocked(span.AliasTraceID, apiDepEntry{api: entry, viaAlias: true})
 		if pAlias = a.pending[span.AliasTraceID]; pAlias != nil {
 			delete(a.pending, span.AliasTraceID)
 		}
@@ -185,19 +192,19 @@ func (a *apiDepTracker) flushEntry(span *request.Span) {
 	a.mu.Unlock()
 	if p != nil {
 		for _, c := range p.calls {
-			a.recordPair(entry, c, cluster)
+			a.recordPair(entry, c, cluster, false)
 		}
 	}
 	if pAlias != nil {
 		for _, c := range pAlias.calls {
-			a.recordPair(entry, c, cluster)
+			a.recordPair(entry, c, cluster, true)
 		}
 	}
 }
 
 // rememberEntryLocked records a flushed entry under the given trace id so
 // late-delivered egress spans still join. Callers hold a.mu.
-func (a *apiDepTracker) rememberEntryLocked(id trace2.TraceID, entry string) {
+func (a *apiDepTracker) rememberEntryLocked(id trace2.TraceID, entry apiDepEntry) {
 	if _, known := a.entries[id]; !known {
 		if len(a.entriesFifo) >= apiDepMaxPendingTraces {
 			oldest := a.entriesFifo[0]
@@ -209,7 +216,11 @@ func (a *apiDepTracker) rememberEntryLocked(id trace2.TraceID, entry string) {
 	a.entries[id] = entry
 }
 
-func (a *apiDepTracker) recordPair(entry string, c apiDepCall, cluster string) {
+// recordPair counts one entry -> egress call. parented says how the call was tied
+// to its entry: "w3c" (same trace, parent span on the wire), "alias" (joined through
+// the trace id the app echoed in traceresponse — exact), or "inferred" (same trace
+// id, no parent span).
+func (a *apiDepTracker) recordPair(entry string, c apiDepCall, cluster string, viaAlias bool) {
 	key := [2]string{entry, c.dstAPI}
 	a.mu.Lock()
 	_, known := a.pairs[key]
@@ -223,7 +234,10 @@ func (a *apiDepTracker) recordPair(entry string, c apiDepCall, cluster string) {
 	}
 	a.mu.Unlock()
 	parented := "inferred"
-	if c.parented {
+	switch {
+	case viaAlias:
+		parented = "alias"
+	case c.parented:
 		parented = "w3c"
 	}
 	attrs := []attribute.KeyValue{
