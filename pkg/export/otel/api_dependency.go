@@ -14,8 +14,8 @@
 // its time window, still join it.
 //
 // Calls that never join an entry (background jobs, consumers, buffer
-// eviction, per-request cap) are dropped, never guessed, and counted in
-// api_dependency_dropped_total{reason}. The service-graph metric still covers
+// eviction, per-request cap, a parent the settler refused) are dropped, never
+// guessed, and counted in api_dependency_dropped_total{reason}. The service-graph metric still covers
 // them at service granularity.
 //
 // Bounds (cannot regress into a leak):
@@ -66,6 +66,7 @@ type apiDepDrops struct {
 	perRequestCap int64 // reason="per_request_cap"
 	evicted       int64 // reason="pending_evicted"
 	noEntry       int64 // reason="no_entry"
+	detached      int64 // reason="parent_detached"
 }
 
 type apiDepCall struct {
@@ -141,7 +142,19 @@ func (a *apiDepTracker) Span(span *request.Span) {
 	}
 }
 
+// parentDetached tells a call whose parent the conditional-parent settler
+// refused (it started after its request had ended). The settler keeps the trace
+// id for downstream consistency, so the trace id alone is no link to an entry.
+func parentDetached(span *request.Span) bool {
+	return span.ParentConditional && !span.ParentSpanID.IsValid()
+}
+
 func (a *apiDepTracker) addEgress(span *request.Span) {
+	if parentDetached(span) {
+		a.countDrops(&apiDepDrops{detached: 1})
+		return
+	}
+
 	call := apiDepCall{
 		dstAPI:     span.TraceName(),
 		serverAddr: request.HTTPClientHost(span),
@@ -290,6 +303,7 @@ func (a *apiDepTracker) countDrops(drops *apiDepDrops) {
 	a.countDrop("per_request_cap", drops.perRequestCap)
 	a.countDrop("pending_evicted", drops.evicted)
 	a.countDrop("no_entry", drops.noEntry)
+	a.countDrop("parent_detached", drops.detached)
 }
 
 func (a *apiDepTracker) countDrop(reason string, n int64) {

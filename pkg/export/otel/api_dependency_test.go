@@ -275,5 +275,19 @@ func TestAPIDep_CallAfterResponseJoinsItsParentEntry(t *testing.T) {
 	assert.Equal(t, "POST /fire", c.adds[0]["entry_api"])
 }
 
+func TestAPIDep_DetachedCallIsNotJoined(t *testing.T) {
+	tr, c, _, d := newTestTrackerWithDrops()
+	withClock(tr)
+
+	// the settler refused the parent: the trace id stays, the parent is gone
+	call := timed(clientSpan(tid(12), "/poll", "svc-d", false), 300, 350)
+	call.ParentConditional = true
+	tr.Span(call)
+	tr.Span(timed(serverSpan(tid(12), "/finished"), 100, 200))
+
+	assert.Empty(t, c.adds)
+	assert.Equal(t, int64(1), droppedBy(d)["parent_detached"])
+}
+
 // keep the linter honest about the helper
 var _ = attrsOf
