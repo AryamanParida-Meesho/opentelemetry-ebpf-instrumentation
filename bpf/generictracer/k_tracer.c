@@ -142,6 +142,12 @@ int BPF_KRETPROBE_GUARDED(obi_kretprobe_sys_accept4, s32 fd) {
         info.p_conn.pid = host_pid;
         info.orig_dport = orig_dport;
 
+        // A new connection carries no request yet: drop a server trace left by an
+        // earlier connection from the same client address and port.
+        connection_info_part_t conn_part = {};
+        populate_ephemeral_info(&conn_part, &info.p_conn.conn, orig_dport, host_pid, FD_SERVER);
+        bpf_map_delete_elem(&server_traces_aux, &conn_part);
+
         // to support SSL on missing handshake
         bpf_map_update_elem(&pid_tid_to_conn, &id, &info, BPF_ANY);
 

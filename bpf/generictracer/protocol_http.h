@@ -147,19 +147,6 @@ static __always_inline void mark_http_server_thread_trace_response_sent(http_inf
     }
 }
 
-// The connection-keyed copy too, so a task created after the response (on a
-// connection about to carry its next request) is not tied to this request.
-static __always_inline void mark_http_server_conn_trace_response_sent(const http_info_t *info) {
-    // conn_info is in user-space order: s is the client side, which keys server_traces_aux
-    connection_info_part_t conn_part = {.type = FD_SERVER, .pid = info->pid.host_pid};
-    populate_partial_info(&conn_part, info->conn_info.s_addr, info->conn_info.s_port);
-
-    tp_info_pid_t *server = bpf_map_lookup_elem(&server_traces_aux, &conn_part);
-    if (server && *(const u64 *)server->tp.span_id == *(const u64 *)info->tp.span_id) {
-        server->response_sent = 1;
-    }
-}
-
 static __always_inline void submit_http_event(http_info_t *info, pid_connection_info_t *pid_conn) {
     if (!http_info_emittable(info) || info->submitted) {
         return;
@@ -434,7 +421,6 @@ static __always_inline void handle_http_response(unsigned char *small_buf,
     if (info->type == k_event_type_http_request) {
         info->delayed = 1;
         mark_http_server_thread_trace_response_sent(info);
-        mark_http_server_conn_trace_response_sent(info);
         if (high_request_volume && !info->ssl) {
             submit_http_event(info, pid_conn);
         }

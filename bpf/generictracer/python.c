@@ -304,9 +304,9 @@ int GUARDED_PROG(obi_uprobe_copy_context, struct pt_regs *, ctx) {
 }
 
 // Remember the request the new task is created under: its parent's, or else the
-// one in flight on its connection. A finished request is not the task's, e.g. for
-// a per-connection task created at accept while the entry still holds an earlier
-// connection's request.
+// latest one on its connection (a task created right after the response, e.g.
+// fire-and-forget, still belongs to it). A connection accepted after that request
+// does not inherit it: accept() clears the connection's entry.
 static __always_inline void remember_task_request(const u64 pid_tgid,
                                                   const python_addr_key_t *task_key,
                                                   const u64 generation,
@@ -323,7 +323,7 @@ static __always_inline void remember_task_request(const u64 pid_tgid,
     } else {
         const tp_info_pid_t *server =
             conn->port ? bpf_map_lookup_elem(&server_traces_aux, conn) : NULL;
-        if (!server || !server->valid || server->response_sent) {
+        if (!server || !server->valid) {
             return;
         }
         req->server = *server;
