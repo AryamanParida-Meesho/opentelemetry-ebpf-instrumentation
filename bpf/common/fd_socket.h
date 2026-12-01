@@ -15,11 +15,12 @@
 enum { k_inode_type_mask = 0170000, k_inode_type_socket = 0140000 };
 
 // The connection behind one of the current process's socket fds, read from its
-// fd table. For fds the process never accept()ed itself, e.g. the connections a
-// Node.js cluster primary hands to its workers over SCM_RIGHTS: fd_to_connection
-// only learns fds at accept(). The result lives in per-CPU scratch memory (callers
-// inline into programs close to the BPF stack limit) and is valid until the next call.
-static __always_inline const connection_info_t *connection_for_current_fd(const s32 fd) {
+// fd table, in socket order (s is the local side). For fds the process never
+// accept()ed or connect()ed while OBI was watching: connections a Node.js cluster
+// primary hands to its workers over SCM_RIGHTS, or sockets opened before OBI
+// attached. The result lives in per-CPU scratch memory (callers inline into
+// programs close to the BPF stack limit) and is valid until the next call.
+static __always_inline connection_info_t *current_fd_connection(const s32 fd) {
     if (fd < 0) {
         return 0;
     }
@@ -59,6 +60,14 @@ static __always_inline const connection_info_t *connection_for_current_fd(const 
         return 0;
     }
 
-    sort_connection_info(conn);
+    return conn;
+}
+
+// The same connection, sorted the way fd_to_connection and the trace maps key it.
+static __always_inline const connection_info_t *connection_for_current_fd(const s32 fd) {
+    connection_info_t *conn = current_fd_connection(fd);
+    if (conn) {
+        sort_connection_info(conn);
+    }
     return conn;
 }
