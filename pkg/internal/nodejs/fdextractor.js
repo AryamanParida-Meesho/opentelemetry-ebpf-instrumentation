@@ -102,7 +102,30 @@
           orig.serverEmit.call(this, event, ...args),
         );
       }
+      if (event === 'request') {
+        // One store per request: the connection's store is shared by every
+        // request it carries, and a call made after this response (when the
+        // connection may already carry the next request) must not be credited
+        // to either of them.
+        const conn = als.getStore();
+        const res = args[1];
+        if (conn && res && typeof res.once === 'function') {
+          const store = { incomingFd: conn.incomingFd, done: false };
+          const finish = () => {
+            store.done = true;
+          };
+          res.once('finish', finish);
+          res.once('close', finish);
+          return als.run(store, () => orig.serverEmit.call(this, event, ...args));
+        }
+      }
       return orig.serverEmit.call(this, event, ...args);
+    };
+
+    // the request the current callback serves, if it is still being served
+    const liveStore = () => {
+      const store = als.getStore();
+      return store && !store.done ? store : undefined;
     };
 
     // An outgoing socket used outside any request is reported once with this
@@ -145,7 +168,7 @@
     }
 
     net.Socket.prototype.connect = function (...args) {
-      const store = als.getStore();
+      const store = liveStore();
       const sock = this;
       const result = orig.socketConnect.apply(this, args);
 
@@ -172,7 +195,7 @@
         return doWrite();
       }
 
-      const store = als.getStore();
+      const store = liveStore();
 
       if (store) {
         const outFd = this._handle && this._handle.fd;
