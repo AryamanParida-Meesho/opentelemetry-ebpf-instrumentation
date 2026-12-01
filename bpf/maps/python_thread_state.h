@@ -14,6 +14,8 @@ typedef struct python_thread_state {
     u64 current_context;
     u64 inflight_task;
     u64 start_monotime_ns;
+    u8 current_context_bound; // current_context's task binding was valid on entry
+    u8 _pad[7];
 } python_thread_state_t;
 
 struct {

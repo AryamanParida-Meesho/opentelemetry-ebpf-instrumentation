@@ -140,6 +140,18 @@ int GUARDED_PROG(obi_uprobe_task_step_ret, struct pt_regs *, ctx) {
     return 0;
 }
 
+// ContextVar.set() inside Context.run() gives the context new vars. Keep a
+// binding that was valid when the run started (e.g. anyio sets a var in the copy
+// it hands to a worker thread before the worker runs it).
+static __always_inline void refresh_context_binding_vars(u64 pid_tgid, u64 context) {
+    const python_addr_key_t context_key = python_addr_key(pid_tgid, context);
+    python_context_task_t *mapping =
+        (python_context_task_t *)bpf_map_lookup_elem(&python_context_task, &context_key);
+    if (mapping) {
+        mapping->vars = read_python_context_vars(context);
+    }
+}
+
 SEC("uprobe/libpython3.:context_run")
 int GUARDED_PROG(obi_uprobe_context_run, struct pt_regs *, ctx) {
     const u64 id = bpf_get_current_pid_tgid();
@@ -165,6 +177,7 @@ int GUARDED_PROG(obi_uprobe_context_run, struct pt_regs *, ctx) {
         thread_state->start_monotime_ns = bpf_ktime_get_ns();
     }
     thread_state->current_context = context;
+    thread_state->current_context_bound = 0;
 
     // asyncio.to_thread worker has no current_task; look up which task copied this context.
     // The ctx_vars check rejects stale bindings left by a freed context whose
@@ -173,6 +186,7 @@ int GUARDED_PROG(obi_uprobe_context_run, struct pt_regs *, ctx) {
     const python_task_resolution_t resolution =
         resolve_python_task_from_context(id, context, &task_ref);
     if (resolution == PYTHON_TASK_RESOLVED) {
+        thread_state->current_context_bound = 1;
         refresh_obi_ctx_for_task(id, &task_ref);
     } else if (thread_state->current_task == k_python_state_none) {
         // Worker thread (no current_task) reusing entry from a previous job:
@@ -198,7 +212,11 @@ int GUARDED_PROG(obi_uretprobe_context_run, struct pt_regs *, ctx) {
         return 0;
     }
 
+    if (thread_state->current_context && thread_state->current_context_bound) {
+        refresh_context_binding_vars(id, thread_state->current_context);
+    }
     thread_state->current_context = k_python_state_none;
+    thread_state->current_context_bound = 0;
     thread_state->start_monotime_ns = bpf_ktime_get_ns();
     // Only worker threads have no current_task here; on the event-loop thread
     // task_step_ret owns obi_ctx cleanup so we leave it alone
