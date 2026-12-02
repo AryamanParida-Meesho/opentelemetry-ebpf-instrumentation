@@ -64,13 +64,13 @@ var MetricTypes = []string{
 // MetricsReporter implements the graph node that receives request.Span
 // instances and forwards them as OTEL metrics.
 type MetricsReporter struct {
-	ctx              context.Context
-	evictions        sync.WaitGroup
-	cfg              *otelcfg.MetricsConfig
-	jointMetricsCfg  *perapp.GlobalMetricsConfig
-	nodeMeta         metadata.NodeMeta
-	k8sInformer      *kube.MetadataProvider
-	apiDepPlace      struct {
+	ctx             context.Context
+	evictions       sync.WaitGroup
+	cfg             *otelcfg.MetricsConfig
+	jointMetricsCfg *perapp.GlobalMetricsConfig
+	nodeMeta        metadata.NodeMeta
+	k8sInformer     *kube.MetadataProvider
+	apiDepPlace     struct {
 		once   sync.Once
 		placer *apiDepPlacer
 	}
