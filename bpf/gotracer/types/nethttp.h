@@ -37,13 +37,14 @@ typedef struct server_http_func_invocation {
     u8 path[k_path_max_len];
     u8 raw_query[k_query_max_len];
     u8 pattern[k_pattern_max_len];
+    // Request.Host: the Host header (or :authority) the request was sent to
+    u8 host[k_host_max_len];
     u8 is_tls;
     bool is_jsonrpc;
     u8 proto_major;
     u8 proto_minor;
     // set when an exception capture saw this request's goroutine panic
     bool panicked;
-    u8 _pad[4];
 } server_http_func_invocation_t;
 
 typedef struct http2_owned_stream_ref {

@@ -144,14 +144,25 @@ int GUARDED_PROG(obi_uprobe_ServeHTTP, struct pt_regs *, ctx) {
         bpf_dbg_printk("path=%s", invocation->path);
         bpf_dbg_printk("raw_query=%s", invocation->raw_query);
 
-        res = bpf_probe_read(
-            &invocation->content_length,
-            sizeof(invocation->content_length),
-            (void *)(req + go_offset_of(ot, (go_offset){.v = _content_length_ptr_pos})));
+        const u64 content_length_pos = go_offset_of(ot, (go_offset){.v = _content_length_ptr_pos});
+        res = bpf_probe_read(&invocation->content_length,
+                             sizeof(invocation->content_length),
+                             (void *)(req + content_length_pos));
         if (res) {
             bpf_dbg_printk("can't read http Request.ContentLength");
             goto done;
         }
+
+        // Request.Host follows ContentLength, TransferEncoding ([]string) and
+        // Close (bool, padded) in every Go release since 1.17; the offsets
+        // table carries no entry for it. Best-effort: a failed read leaves the
+        // span without a host.
+        enum { k_req_host_after_content_length = 40 };
+        read_go_str("host",
+                    req,
+                    content_length_pos + k_req_host_after_content_length,
+                    invocation->host,
+                    sizeof(invocation->host));
 
         const u64 proto_major_pos = go_offset_of(ot, (go_offset){.v = _req_proto_major_pos});
         const u64 proto_minor_pos = go_offset_of(ot, (go_offset){.v = _req_proto_minor_pos});
@@ -783,7 +794,7 @@ static __always_inline int serve_http_returns(struct pt_regs *ctx, const bool pa
     trace->type = k_event_type_http_request;
     trace->start_monotime_ns = invocation->start_monotime_ns;
     trace->end_monotime_ns = bpf_ktime_get_ns();
-    trace->host[0] = '\0';
+    __builtin_memcpy(trace->host, invocation->host, sizeof(trace->host));
     if (invocation->is_tls) {
         bpf_memcpy(trace->scheme, "https", 6);
     } else {
