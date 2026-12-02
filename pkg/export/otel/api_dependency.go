@@ -7,6 +7,10 @@
 //
 //	api_dependency_total{entry_api, entry_host, dst_api, server_address, parented, join}
 //
+// Both counters also carry the zone and region of the emitting instance, and
+// api_dependency_entry_total the caller's cluster, zone and workload
+// (api_dependency_place.go).
+//
 // A call is attributed to the entry span that caused it, in this order:
 //
 //  1. span: the call's parent span id is an entry span's id (exact; Go
@@ -66,6 +70,7 @@ const (
 	apiDepMaxCallsPerTrace   = 64    // buffered egress calls per trace
 	apiDepMaxEntriesPerTrace = 16    // entry spans remembered per trace
 	apiDepMaxPairs           = 2048  // distinct label pairs per instance
+	apiDepMaxEntryKeys       = 8192  // distinct entry label sets per instance (callers multiply them)
 
 	// apiDepSettle lets entry spans delivered slightly out of order arrive
 	// before a call without an exact parent is attributed.
@@ -89,7 +94,9 @@ type apiDepCall struct {
 	arrived    time.Time
 	dstAPI     string
 	serverAddr string
-	parented   bool
+	// server is where serverAddr runs when it is an IP, not a host name
+	server   apiDepPlace
+	parented bool
 }
 
 // apiDepEntry is an entry span remembered for its trace. viaAlias marks an
@@ -100,6 +107,14 @@ type apiDepEntry struct {
 	api        string
 	host       string
 	viaAlias   bool
+	// client is where the request came from
+	client apiDepPlace
+}
+
+// apiDepEntryKey is one api_dependency_entry_total label set.
+type apiDepEntryKey struct {
+	api, host string
+	client    apiDepPlace
 }
 
 func (e *apiDepEntry) contains(c *apiDepCall) bool {
@@ -135,15 +150,20 @@ type apiDepTracker struct {
 	// waiting holds the traces that have calls not yet attributed.
 	waiting map[trace2.TraceID]struct{}
 	pairs   map[[3]string]struct{}
-	hosts   map[[2]string]struct{}
+	hosts   map[apiDepEntryKey]struct{}
 
 	// cluster is the k8s cluster name, captured once from the first span's
 	// service metadata and emitted as a datapoint attribute so it survives
 	// Prometheus remote-write (resource attributes do not).
 	cluster string
+
+	// placer resolves peer IPs; local is this instance's own place, learned
+	// from the first span whose local IP it resolves.
+	placer *apiDepPlacer
+	local  apiDepPlace
 }
 
-func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument.Int64Counter) *apiDepTracker {
+func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument.Int64Counter, placer *apiDepPlacer) *apiDepTracker {
 	return &apiDepTracker{
 		ctx:     ctx,
 		counter: counter,
@@ -153,7 +173,8 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		traces:  map[trace2.TraceID]*apiDepTrace{},
 		waiting: map[trace2.TraceID]struct{}{},
 		pairs:   map[[3]string]struct{}{},
-		hosts:   map[[2]string]struct{}{},
+		hosts:   map[apiDepEntryKey]struct{}{},
+		placer:  placer,
 	}
 }
 
@@ -185,23 +206,66 @@ func (a *apiDepTracker) Span(span *request.Span) {
 	if a.cluster == "" {
 		a.cluster = span.Service.Metadata[attr.K8sClusterName]
 	}
+	cluster, local := a.cluster, a.local
+	a.mu.Unlock()
+
+	// Kubernetes store lookups happen outside the tracker lock.
+	if local.zone == "" {
+		local = a.learnLocal(span, cluster)
+	}
+	peer := a.peerPlace(span, cluster)
+
+	a.mu.Lock()
 	var records []apiDepRecord
 	var entry *apiDepEntry
 	if span.IsClientSpan() {
-		records = a.addEgressLocked(span)
+		records = a.addEgressLocked(span, peer)
 	} else {
-		records, entry = a.addEntryLocked(span)
+		records, entry = a.addEntryLocked(span, peer)
 	}
-	cluster := a.cluster
 	a.mu.Unlock()
 
 	if entry != nil {
-		a.recordEntry(entry, cluster)
+		a.recordEntry(entry, cluster, local)
 	}
-	a.record(records, cluster)
+	a.record(records, cluster, local)
 }
 
-func (a *apiDepTracker) addEgressLocked(span *request.Span) []apiDepRecord {
+// learnLocal finds this instance's zone from its own IP: the server span's
+// local address, or the client span's source address.
+func (a *apiDepTracker) learnLocal(span *request.Span, cluster string) apiDepPlace {
+	ip := span.Host
+	if span.IsClientSpan() {
+		ip = span.Peer
+	}
+	local := a.placer.place(ip, cluster)
+	if local.zone == "" {
+		return local
+	}
+
+	a.mu.Lock()
+	a.local = local
+	a.mu.Unlock()
+
+	return local
+}
+
+// peerPlace is where the other end of the span runs: the caller of an entry
+// span, or the server of a call that dialed an IP. Calls to host names are
+// placed by the flow-builder through the callee's own counters.
+func (a *apiDepTracker) peerPlace(span *request.Span, cluster string) apiDepPlace {
+	if !span.IsClientSpan() {
+		return a.placer.place(span.Peer, cluster)
+	}
+	addr := request.HTTPClientServerAddr(span)
+	if !isIPAddress(addr) {
+		return apiDepPlace{}
+	}
+
+	return a.placer.place(addr, cluster)
+}
+
+func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace) []apiDepRecord {
 	call := apiDepCall{
 		parentID:   span.ParentSpanID,
 		start:      span.RequestStart,
@@ -209,6 +273,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span) []apiDepRecord {
 		arrived:    a.now(),
 		dstAPI:     span.TraceName(),
 		serverAddr: request.HTTPClientServerAddr(span),
+		server:     server,
 		parented:   span.ParentSpanID.IsValid(),
 	}
 	t := a.traceLocked(span.TraceID)
@@ -222,13 +287,14 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span) []apiDepRecord {
 	return nil
 }
 
-func (a *apiDepTracker) addEntryLocked(span *request.Span) ([]apiDepRecord, *apiDepEntry) {
+func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace) ([]apiDepRecord, *apiDepEntry) {
 	entry := apiDepEntry{
 		spanID: span.SpanID,
 		start:  span.RequestStart,
 		end:    span.End,
 		api:    span.TraceName(),
 		host:   entryHost(span),
+		client: client,
 	}
 	records := a.rememberEntryLocked(span.TraceID, entry)
 	// Alias patch: the app echoed its own trace id for this request, so its
@@ -306,10 +372,10 @@ func (a *apiDepTracker) sweep(now time.Time) {
 			delete(a.waiting, id)
 		}
 	}
-	cluster := a.cluster
+	cluster, local := a.cluster, a.local
 	a.mu.Unlock()
 
-	a.record(records, cluster)
+	a.record(records, cluster, local)
 }
 
 // attributeWaiting decides the entry of a waiting call. done reports whether
@@ -428,16 +494,17 @@ func entryHost(span *request.Span) string {
 	return request.HostWithoutPort(request.HostFromSchemeHost(span))
 }
 
-// recordEntry counts one entry span by API and the host it was sent to.
-func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string) {
+// recordEntry counts one entry span by API, the host it was sent to and
+// where the caller runs.
+func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDepPlace) {
 	if a.entries == nil {
 		return
 	}
-	key := [2]string{e.api, e.host}
+	key := apiDepEntryKey{api: e.api, host: e.host, client: e.client}
 	a.mu.Lock()
 	_, known := a.hosts[key]
 	if !known {
-		if len(a.hosts) >= apiDepMaxPairs {
+		if len(a.hosts) >= apiDepMaxEntryKeys {
 			a.mu.Unlock()
 			a.overfl.Add(a.ctx, 1)
 			return
@@ -452,20 +519,37 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string) {
 	if cluster != "" {
 		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
 	}
+	attrs = appendLocal(attrs, local)
+	attrs = appendIfSet(attrs, "client_cluster", e.client.cluster)
+	attrs = appendIfSet(attrs, "client_zone", e.client.zone)
+	attrs = appendIfSet(attrs, "client_workload", e.client.workload)
 	a.entries.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
 }
 
-func (a *apiDepTracker) record(records []apiDepRecord, cluster string) {
+func (a *apiDepTracker) record(records []apiDepRecord, cluster string, local apiDepPlace) {
 	for i := range records {
-		a.recordPair(&records[i], cluster)
+		a.recordPair(&records[i], cluster, local)
 	}
+}
+
+// appendLocal adds the emitting instance's zone and region.
+func appendLocal(attrs []attribute.KeyValue, local apiDepPlace) []attribute.KeyValue {
+	attrs = appendIfSet(attrs, "zone", local.zone)
+	return appendIfSet(attrs, "region", local.region)
+}
+
+func appendIfSet(attrs []attribute.KeyValue, key, value string) []attribute.KeyValue {
+	if value == "" {
+		return attrs
+	}
+	return append(attrs, attribute.String(key, value))
 }
 
 // recordPair counts one entry -> egress call. parented says how the call was
 // tied to its entry on the wire: "w3c" (parent span on the wire), "alias"
 // (joined through the trace id the app echoed in traceresponse), or "inferred"
 // (same trace id, no parent span). join says how the entry was chosen.
-func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string) {
+func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDepPlace) {
 	key := [3]string{r.entry.api, r.entry.host, r.call.dstAPI}
 	a.mu.Lock()
 	_, known := a.pairs[key]
@@ -496,5 +580,8 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string) {
 	if cluster != "" {
 		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
 	}
+	attrs = appendLocal(attrs, local)
+	attrs = appendIfSet(attrs, "server_workload", r.call.server.workload)
+	attrs = appendIfSet(attrs, "server_zone", r.call.server.zone)
 	a.counter.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
 }

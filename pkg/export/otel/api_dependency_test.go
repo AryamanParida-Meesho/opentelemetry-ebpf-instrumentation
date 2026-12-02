@@ -80,7 +80,7 @@ var testClock = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 func newTestTracker() (*apiDepTracker, *fakeCounter, *fakeCounter) {
 	c, o := &fakeCounter{}, &fakeCounter{}
-	tr := newAPIDepTracker(context.Background(), c, o, &fakeCounter{})
+	tr := newAPIDepTracker(context.Background(), c, o, &fakeCounter{}, nil)
 	tr.now = func() time.Time { return testClock }
 	return tr, c, o
 }

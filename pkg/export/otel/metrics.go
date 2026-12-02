@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/export/otel/otelcfg"
 	"go.opentelemetry.io/obi/pkg/export/otel/perapp"
 	"go.opentelemetry.io/obi/pkg/internal/shutdown"
+	"go.opentelemetry.io/obi/pkg/kube"
 	"go.opentelemetry.io/obi/pkg/metadata"
 	"go.opentelemetry.io/obi/pkg/pipe/global"
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
@@ -68,6 +69,11 @@ type MetricsReporter struct {
 	cfg              *otelcfg.MetricsConfig
 	jointMetricsCfg  *perapp.GlobalMetricsConfig
 	nodeMeta         metadata.NodeMeta
+	k8sInformer      *kube.MetadataProvider
+	apiDepPlace      struct {
+		once   sync.Once
+		placer *apiDepPlacer
+	}
 	attributes       *attributes.AttrSelector
 	exporter         sdkmetric.Exporter
 	reporters        otelcfg.ReporterPool[*svc.Attrs, *Metrics]
@@ -254,6 +260,7 @@ func newMetricsReporter(
 		targetMetrics:       map[svc.UID]*TargetMetrics{},
 		attributes:          attribProvider,
 		nodeMeta:            ctxInfo.NodeMeta,
+		k8sInformer:         ctxInfo.K8sInformer,
 		input:               input.Subscribe(msg.SubscriberName("otelMetrics.InputSpans")),
 		processEvents:       processEventCh.Subscribe(msg.SubscriberName("otelMetrics.ProcessEvents")),
 		userAttribSelection: selectorCfg.SelectionCfg,
@@ -886,9 +893,28 @@ func (mr *MetricsReporter) setupAPIDependencyMeter(m *Metrics, meter instrument.
 	if err != nil {
 		return fmt.Errorf("creating api dependency entry counter: %w", err)
 	}
-	m.apiDep = newAPIDepTracker(m.ctx, counter, overflow, entries)
+	m.apiDep = newAPIDepTracker(m.ctx, counter, overflow, entries, mr.apiDepPlacer())
 	m.apiDep.startSweeper()
 	return nil
+}
+
+// apiDepPlacer is shared by every service instance: it reads the cluster-wide
+// Kubernetes store, when there is one.
+func (mr *MetricsReporter) apiDepPlacer() *apiDepPlacer {
+	mr.apiDepPlace.once.Do(func() {
+		var store *kube.Store
+		if mr.k8sInformer != nil && mr.k8sInformer.IsKubeEnabled() {
+			s, err := mr.k8sInformer.Get(mr.ctx)
+			if err != nil {
+				mr.log.Warn("api_dependency: no Kubernetes store, peers are not placed", "error", err)
+			} else {
+				store = s
+			}
+		}
+		mr.apiDepPlace.placer = newAPIDepPlacer(store)
+	})
+
+	return mr.apiDepPlace.placer
 }
 
 func (mr *MetricsReporter) newMetricsInstance(service *svc.Attrs) Metrics {
