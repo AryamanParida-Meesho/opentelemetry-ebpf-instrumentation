@@ -151,6 +151,30 @@ func TestHTTPRequestTraceToSpan_FullPath(t *testing.T) {
 	})
 }
 
+func TestHTTPRequestTraceToSpan_GRPCAuthority(t *testing.T) {
+	for _, typ := range []request.EventType{request.EventTypeGRPC, request.EventTypeGRPCClient} {
+		tr := makeGRPCRequestTrace("/pkg.Svc/Method", 0, 1)
+		tr.Type = uint8(typ)
+		copy(tr.Host[:], tocstr("svc-e.beyla-golden:50051"))
+
+		s := HTTPRequestTraceToSpan(nil, &tr)
+
+		assert.Equal(t, "svc-e.beyla-golden:50051", s.RequestAuthority)
+		assert.Empty(t, s.Statement)
+	}
+
+	t.Run("HTTP host stays in the scheme-host statement", func(t *testing.T) {
+		tr := makeHTTPRequestTrace("GET", "/x", 200, 0, 0, 1)
+		copy(tr.Scheme[:], tocstr("http"))
+		copy(tr.Host[:], tocstr("go-edge.beyla-golden:8080"))
+
+		s := HTTPRequestTraceToSpan(nil, &tr)
+
+		assert.Empty(t, s.RequestAuthority)
+		assert.Equal(t, "go-edge.beyla-golden:8080", request.HostFromSchemeHost(&s))
+	})
+}
+
 func TestRequestTraceParsing(t *testing.T) {
 	t.Run("Test basic parsing", func(t *testing.T) {
 		tr := makeHTTPRequestTrace("POST", "/users", 200, 1024, 2048, 5)

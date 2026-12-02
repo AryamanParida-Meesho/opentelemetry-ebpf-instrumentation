@@ -131,3 +131,26 @@ struct {
     __type(value, tp_info_t);
     __uint(max_entries, MAX_CONCURRENT_REQUESTS);
 } ongoing_grpc_server_stream_tps SEC(".maps");
+
+// :authority per server stream. operateHeaders writes, handleStream moves it to
+// the goroutine serving the stream.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, stream_key_t);
+    __type(value, grpc_authority_t);
+    __uint(max_entries, MAX_CONCURRENT_REQUESTS);
+} grpc_server_stream_authority SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, go_addr_key_t); // goroutine serving the stream
+    __type(value, grpc_authority_t);
+    __uint(max_entries, MAX_CONCURRENT_REQUESTS);
+} ongoing_grpc_server_authority SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, go_addr_key_t); // original ClientConn invocation goroutine
+    __type(value, grpc_authority_t);
+    __uint(max_entries, MAX_CONCURRENT_REQUESTS);
+} ongoing_grpc_client_authority SEC(".maps");

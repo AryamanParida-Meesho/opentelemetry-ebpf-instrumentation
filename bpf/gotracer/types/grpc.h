@@ -5,6 +5,7 @@
 
 #include <bpfcore/vmlinux.h>
 
+#include <common/common.h>
 #include <common/connection_info.h>
 #include <common/go_addr_key.h>
 #include <common/grpc_h2_owned_stream.h>
@@ -12,6 +13,11 @@
 
 #include <gotracer/types/go_h2.h>
 #include <gotracer/types/stream_key.h>
+
+// The :authority a Go gRPC request was sent to.
+typedef struct grpc_authority {
+    unsigned char host[k_host_max_len];
+} grpc_authority_t;
 
 typedef struct grpc_srv_func_invocation {
     u64 start_monotime_ns;

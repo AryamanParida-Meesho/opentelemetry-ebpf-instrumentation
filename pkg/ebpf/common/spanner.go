@@ -57,6 +57,14 @@ func HTTPRequestTraceToSpan(parseCtx *EBPFParseContext, trace *HTTPRequestTrace)
 		hostPort = int(trace.Conn.D_port)
 	}
 
+	// Go gRPC probes record the request's :authority in the host field.
+	authority := ""
+	eventType := request.EventType(trace.Type)
+	if eventType == request.EventTypeGRPC || eventType == request.EventTypeGRPCClient {
+		authority = origHost
+		origHost = ""
+	}
+
 	schemeHost := ""
 	if scheme != "" || origHost != "" {
 		schemeHost = strings.Join([]string{scheme, origHost}, request.SchemeHostSeparator)
@@ -68,7 +76,7 @@ func HTTPRequestTraceToSpan(parseCtx *EBPFParseContext, trace *HTTPRequestTrace)
 	}
 
 	span := request.Span{
-		Type:           request.EventType(trace.Type),
+		Type:           eventType,
 		Method:         method,
 		Path:           path,
 		FullPath:       fullPath,
@@ -93,9 +101,10 @@ func HTTPRequestTraceToSpan(parseCtx *EBPFParseContext, trace *HTTPRequestTrace)
 			UserPID:   app.PID(trace.Pid.UserPid),
 			Namespace: trace.Pid.Ns,
 		},
-		Statement: schemeHost,
-		JSONRPC:   jsonRPC,
-		SubType:   subType,
+		Statement:        schemeHost,
+		RequestAuthority: authority,
+		JSONRPC:          jsonRPC,
+		SubType:          subType,
 	}
 
 	if parseCtx != nil && parseCtx.payloadExtraction.Enabled() && (!span.IsClientSpan() || !parseCtx.defersGoHTTPClientRequests()) {

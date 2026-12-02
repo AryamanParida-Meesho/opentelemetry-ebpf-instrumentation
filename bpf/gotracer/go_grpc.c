@@ -24,6 +24,8 @@
 #include <common/h2_defs.h>
 #include <common/preempt_guard.h>
 #include <common/ringbuf.h>
+#include <common/scratch_mem.h>
+#include <common/strings.h>
 #include <common/trace_helpers.h>
 
 #include <maps/grpc_h2_owned_streams.h>
@@ -147,6 +149,98 @@ replace_grpc_h2_owned_stream(const grpc_h2_header_observation_t *observation) {
     }
 }
 
+enum {
+    k_max_grpc_server_header_fields = 32,
+    k_authority_header_len = sizeof(":authority") - 1,
+    k_host_header_len = sizeof("host") - 1,
+};
+
+SCRATCH_MEM_TYPED(grpc_authority, grpc_authority_t)
+
+static __always_inline bool grpc_header_is_authority(const grpc_header_field_t *field) {
+    unsigned char name[k_authority_header_len];
+
+    if (field->key_len == k_authority_header_len) {
+        if (bpf_probe_read_user(name, k_authority_header_len, field->key_ptr) != 0) {
+            return false;
+        }
+        return stricmp((const char *)name, ":authority", k_authority_header_len);
+    }
+
+    if (field->key_len == k_host_header_len) {
+        if (bpf_probe_read_user(name, k_host_header_len, field->key_ptr) != 0) {
+            return false;
+        }
+        return stricmp((const char *)name, "host", k_host_header_len);
+    }
+
+    return false;
+}
+
+static __always_inline bool grpc_read_authority(grpc_authority_t *authority, void *ptr, u64 len) {
+    if (!read_go_str_n("authority", ptr, len, authority->host, sizeof(authority->host) - 1)) {
+        return false;
+    }
+    authority->host[sizeof(authority->host) - 1] = '\0';
+    return true;
+}
+
+// Records the :authority of the stream a HEADERS frame opens. Pseudo-headers
+// precede regular ones, so the first match is :authority whenever the client
+// sent one; Host is the fallback grpc-go itself applies.
+static __always_inline void grpc_store_stream_authority(void *frame, const stream_key_t *key) {
+    off_table_t *ot = get_offsets_table();
+    const u64 fields_off = go_offset_of(ot, (go_offset){.v = _meta_headers_frame_fields_ptr_pos});
+
+    go_slice_t fields = {};
+    if (bpf_probe_read_user(&fields, sizeof(fields), frame + fields_off) != 0) {
+        return;
+    }
+
+    grpc_authority_t *authority = grpc_authority_mem();
+    if (!authority || !fields.array || fields.len <= 0) {
+        return;
+    }
+
+    for (u8 i = 0; i < k_max_grpc_server_header_fields; i++) {
+        if (i >= fields.len) {
+            break;
+        }
+
+        grpc_header_field_t field = {};
+        if (bpf_probe_read_user(&field, sizeof(field), fields.array + (i * sizeof(field))) != 0) {
+            return;
+        }
+        if (!grpc_header_is_authority(&field)) {
+            continue;
+        }
+
+        if (grpc_read_authority(authority, field.val_ptr, field.val_len)) {
+            bpf_map_update_elem(&grpc_server_stream_authority, key, authority, BPF_ANY);
+        }
+        return;
+    }
+}
+
+// transport.CallHdr.Host, the first field of CallHdr in every grpc-go release,
+// is the :authority the request is sent with.
+static __always_inline void grpc_client_store_authority(const go_addr_key_t *g_key,
+                                                        void *call_hdr) {
+    grpc_authority_t *authority = grpc_authority_mem();
+    if (!authority || !call_hdr) {
+        return;
+    }
+
+    go_string_t host = {};
+    if (bpf_probe_read_user(&host, sizeof(host), call_hdr) != 0) {
+        return;
+    }
+
+    if (grpc_read_authority(authority, host.str, host.len)) {
+        bpf_map_update_elem(&ongoing_grpc_client_authority, g_key, authority, BPF_ANY);
+    }
+}
+
 static __always_inline void grpc_server_conn_info(void *tr, connection_info_t *conn) {
     if (!tr || !conn) {
         return;
@@ -248,6 +342,13 @@ int GUARDED_PROG(obi_uprobe_server_handleStream, struct pt_regs *, ctx) {
                     tp_ptr = stream_tp;
                 }
                 bpf_map_delete_elem(&ongoing_grpc_server_stream_tps, &sk);
+
+                const grpc_authority_t *authority =
+                    bpf_map_lookup_elem(&grpc_server_stream_authority, &sk);
+                if (authority) {
+                    bpf_map_update_elem(&ongoing_grpc_server_authority, &g_key, authority, BPF_ANY);
+                    bpf_map_delete_elem(&grpc_server_stream_authority, &sk);
+                }
             }
         }
 
@@ -299,7 +400,7 @@ int GUARDED_PROG(obi_uprobe_http2Server_operateHeaders, struct pt_regs *, ctx) {
     // Per-stream tp avoids last-writer-wins on the per-transport entry.
     // MetaHeadersFrame.HeadersFrame is *HeadersFrame at offset 0;
     // FrameHeader.StreamID is at offset 8 inside HeadersFrame.
-    if (frame && valid_trace(t.tp.trace_id)) {
+    if (frame) {
         void *headers_frame = NULL;
         bpf_probe_read(&headers_frame, sizeof(headers_frame), frame);
         if (headers_frame) {
@@ -307,7 +408,10 @@ int GUARDED_PROG(obi_uprobe_http2Server_operateHeaders, struct pt_regs *, ctx) {
             bpf_probe_read(&stream_id, sizeof(stream_id), (unsigned char *)headers_frame + 8);
             if (stream_id) {
                 stream_key_t k = {.conn_ptr = (u64)tr, .stream_id = stream_id};
-                bpf_map_update_elem(&ongoing_grpc_server_stream_tps, &k, &t.tp, BPF_ANY);
+                if (valid_trace(t.tp.trace_id)) {
+                    bpf_map_update_elem(&ongoing_grpc_server_stream_tps, &k, &t.tp, BPF_ANY);
+                }
+                grpc_store_stream_authority(frame, &k);
             }
         }
     }
@@ -402,6 +506,11 @@ int GUARDED_PROG(obi_uprobe_server_handleStream_return, struct pt_regs *, ctx) {
     trace->go_start_monotime_ns = invocation->start_monotime_ns;
     bpf_map_delete_elem(&ongoing_goroutines, &g_key);
 
+    const grpc_authority_t *authority = bpf_map_lookup_elem(&ongoing_grpc_server_authority, &g_key);
+    if (authority) {
+        __builtin_memcpy(trace->host, authority->host, sizeof(trace->host));
+    }
+
     // Get method from transport.Stream.Method
     if (!read_go_str("grpc method",
                      stream_ptr,
@@ -440,6 +549,7 @@ int GUARDED_PROG(obi_uprobe_server_handleStream_return, struct pt_regs *, ctx) {
 done:
     go_obi_ctx__end(&g_key, k_obi_ctx_grpc_server, invocation ? &invocation->tp : NULL);
     bpf_map_delete_elem(&ongoing_grpc_server_requests, &g_key);
+    bpf_map_delete_elem(&ongoing_grpc_server_authority, &g_key);
     bpf_map_delete_elem(&ongoing_grpc_request_status, &g_key);
     bpf_map_delete_elem(&go_trace_map, &g_key);
 
@@ -609,6 +719,11 @@ static __always_inline int grpc_connect_done(struct pt_regs *ctx, void *err) {
     trace->proto_major = 0;
     trace->proto_minor = 0;
 
+    const grpc_authority_t *authority = bpf_map_lookup_elem(&ongoing_grpc_client_authority, &g_key);
+    if (authority) {
+        __builtin_memcpy(trace->host, authority->host, sizeof(trace->host));
+    }
+
     // Read arguments from the original set of registers
 
     // Get client request value pointers
@@ -645,6 +760,7 @@ static __always_inline int grpc_connect_done(struct pt_regs *ctx, void *err) {
 done:
     go_obi_ctx__end(&g_key, k_obi_ctx_grpc_client, invocation ? &invocation->tp : NULL);
     bpf_map_delete_elem(&ongoing_grpc_client_requests, &g_key);
+    bpf_map_delete_elem(&ongoing_grpc_client_authority, &g_key);
     return 0;
 }
 
@@ -682,6 +798,7 @@ int GUARDED_PROG(obi_uprobe_ClientConn_Close, struct pt_regs *, ctx) {
     go_obi_ctx__end(&g_key, k_obi_ctx_grpc_client, &invocation->tp);
     cleanup_grpc_request_refs(&g_key);
     bpf_map_delete_elem(&ongoing_grpc_client_requests, &g_key);
+    bpf_map_delete_elem(&ongoing_grpc_client_authority, &g_key);
 
     return 0;
 }
@@ -722,6 +839,10 @@ int GUARDED_PROG(obi_uprobe_transport_http2Client_NewStream, struct pt_regs *, c
     const u64 grpc_t_conn_pos = go_offset_of(ot, (go_offset){.v = _grpc_t_scheme_pos});
     bpf_dbg_printk(
         "goroutine_addr=%lx, t_ptr=%llx, t.conn_pos=%x", goroutine_addr, t_ptr, grpc_t_conn_pos);
+
+    if (bpf_map_lookup_elem(&ongoing_grpc_client_requests, &g_key)) {
+        grpc_client_store_authority(&g_key, GO_PARAM4(ctx));
+    }
 
     if (t_ptr) {
         void *conn_ptr = t_ptr + go_offset_of(ot, (go_offset){.v = _grpc_t_conn_pos}) + 8;
