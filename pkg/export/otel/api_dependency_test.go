@@ -210,3 +210,38 @@ func TestAPIDep_NoAliasKeepsExistingLabels(t *testing.T) {
 	require.Len(t, c.adds, 1)
 	assert.Equal(t, "w3c", c.adds[0]["parented"])
 }
+
+func manualSpan(t trace2.TraceID, name string, kind trace2.SpanKind) *request.Span {
+	return &request.Span{
+		Type:     request.EventTypeManualSpan,
+		Path:     name,
+		TraceID:  t,
+		SpanID:   sid(8),
+		SpanKind: kind,
+	}
+}
+
+func TestAPIDep_AppSpansAreNotEntries(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	// an app wrapping its HTTP client with otelhttp: the wrapper's span ends
+	// right after the call and before the server span
+	tr.Span(clientSpan(tid(1), "/validate", "address-search", true))
+	tr.Span(manualSpan(tid(1), "HTTP POST", trace2.SpanKindInternal))
+	assert.Empty(t, c.adds, "an app span must not take the call as its entry")
+
+	tr.Span(serverSpan(tid(1), "/debug/validate"))
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /debug/validate", c.adds[0]["entry_api"])
+	assert.Equal(t, "GET /validate", c.adds[0]["dst_api"])
+}
+
+func TestAPIDep_AppClientSpansAreNotCalls(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	tr.Span(clientSpan(tid(1), "/validate", "address-search", true))
+	tr.Span(manualSpan(tid(1), "HTTP POST", trace2.SpanKindClient))
+	tr.Span(serverSpan(tid(1), "/debug/validate"))
+	require.Len(t, c.adds, 1, "the probes' client span is the only call")
+	assert.Equal(t, "GET /validate", c.adds[0]["dst_api"])
+}

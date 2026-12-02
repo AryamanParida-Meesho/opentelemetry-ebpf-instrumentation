@@ -108,6 +108,13 @@ func (a *apiDepTracker) Span(span *request.Span) {
 	if !span.TraceID.IsValid() {
 		return
 	}
+	// Spans the application creates itself (captured by the Go auto SDK) share
+	// the trace id but are not requests: an otelhttp client wrapper ends before
+	// the server span and would become the entry ("HTTP POST" instead of the
+	// route), and a manual client span would repeat a call the probes counted.
+	if span.Type == request.EventTypeManualSpan {
+		return
+	}
 	if span.IsClientSpan() {
 		a.addEgress(span)
 	} else {
