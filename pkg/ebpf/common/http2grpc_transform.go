@@ -6,7 +6,6 @@ package ebpfcommon // import "go.opentelemetry.io/obi/pkg/ebpf/common"
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -916,7 +915,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 
 	if stream == nil || !stream.requestSeen {
 		slog.Debug("h2 request block not seen in order", "conn", connID, "stream", event.StreamId,
-			"type", event.Type, "streamKnown", stream != nil, "data", h2DebugHead(event.Data[:]))
+			"type", event.Type, "streamKnown", stream != nil)
 		type result struct {
 			span   request.Span
 			ignore bool
@@ -930,7 +929,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	}
 	if !stream.requestOK {
 		slog.Debug("h2 request block unparsed", "conn", connID, "stream", event.StreamId,
-			"type", event.Type, "data", h2DebugHead(event.Data[:]))
+			"type", event.Type)
 		stream.request = h2RequestMeta{
 			path: "*",
 			grpc: response.grpc || h2c.protocol == GRPC || event.Ssl == 0,
@@ -960,24 +959,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 		event, cached.method, cached.path, cached.fullPath, peer, host, hostPort, status, protocol, cached.authority,
 	)
 	applyH2WireContext(&span, cached.tp, response.alias)
-	if cached.path == "*" {
-		slog.Debug("h2 path unresolved", "conn", connID, "stream", event.StreamId, "type", event.Type,
-			"requestOK", stream.requestOK, "data", h2DebugHead(event.Data[:]))
-	}
 	return span, false, nil
-}
-
-// h2DebugHead renders the start of a captured buffer in debug logs. It is a
-// LogValuer, so nothing is formatted unless the record is actually logged.
-type h2DebugHead []byte
-
-func (h h2DebugHead) LogValue() slog.Value {
-	const n = 96
-	b := []byte(h)
-	if len(b) > n {
-		b = b[:n]
-	}
-	return slog.StringValue(hex.EncodeToString(b))
 }
 
 func ReadHTTP2HeaderEvent(parseContext *EBPFParseContext, record *ringbuf.Record, filter ServiceFilter) error {

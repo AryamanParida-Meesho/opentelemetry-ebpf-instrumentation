@@ -387,7 +387,7 @@ const (
 	entryOverhead = 32
 )
 
-// DebugState reports the tracked table for debug logs.
+// DebugState reports the tracked table (entries, size, partial mode).
 func (d *Decoder) DebugState() (entries int, size uint32, partial bool) {
 	return d.dynTab.table.len(), d.dynTab.size, d.partial
 }
