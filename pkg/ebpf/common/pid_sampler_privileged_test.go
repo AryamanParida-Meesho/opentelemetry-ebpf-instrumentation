@@ -52,3 +52,36 @@ func TestPIDSamplersRemoveNamespaceKeysAfterExit(t *testing.T) {
 
 	require.NoError(t, samplers.Write(m, 1234, 43, nil, nil))
 }
+
+func TestPIDSamplersWriteGlobalSamplerForUnregisteredProcesses(t *testing.T) {
+	original := readNamespacePIDs
+	t.Cleanup(func() { readNamespacePIDs = original })
+	readNamespacePIDs = func(pid app.PID) ([]app.PID, error) { return []app.PID{pid}, nil }
+
+	m, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type:       ebpf.Hash,
+		KeySize:    uint32(unsafe.Sizeof(BpfPidInfoT{})),
+		ValueSize:  uint32(unsafe.Sizeof(BpfSamplerT{})),
+		MaxEntries: 4,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+
+	var samplers PIDSamplers
+	global := &services.SamplerConfig{Name: services.SamplerParentBasedTraceIDRatio, Arg: "0.1"}
+	require.NoError(t, samplers.Write(m, 1234, 42, nil, global))
+
+	want, ok := pidSampler(nil, global)
+	require.True(t, ok)
+	var sampler BpfSamplerT
+	require.NoError(t, m.Lookup(BpfPidInfoT{}, &sampler))
+	require.Equal(t, want, sampler)
+
+	alwaysOn := &services.SamplerConfig{Name: services.SamplerParentBasedAlwaysOn}
+	require.NoError(t, samplers.Write(m, 5678, 42, alwaysOn, global))
+	require.NoError(t, m.Lookup(BpfPidInfoT{UserPid: 5678, Ns: 42}, &sampler))
+	require.Equal(t, alwaysOnSampler, sampler)
+
+	require.NoError(t, samplers.Delete(m, 5678))
+	require.NoError(t, m.Lookup(BpfPidInfoT{}, &sampler))
+}

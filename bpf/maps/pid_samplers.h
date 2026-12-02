@@ -14,7 +14,8 @@
 enum { k_max_pid_samplers = 1 << 14 };
 
 // Keyed by {user_pid, ns}, with host_pid zero, like go_runtime_metric_targets.
-// Processes sampled as parentbased_always_on, the default, have no entry.
+// The all-zero key holds the global sampler for processes without an entry.
+// With no global entry, processes without one sample as parentbased_always_on.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, k_max_pid_samplers);

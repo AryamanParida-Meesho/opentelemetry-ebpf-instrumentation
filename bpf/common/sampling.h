@@ -27,10 +27,19 @@ static __always_inline u8 sampler_decision(const sampler_t *sampler, const tp_in
     return trace_id_ratio_key(tp->trace_id) < sampler->threshold ? k_flag_sampled : 0;
 }
 
+// A process OBI has not registered yet (e.g. a short-lived curl) takes the
+// global sampler, stored under the all-zero key, instead of sampling everything
 static __always_inline const sampler_t *sampler_for_pid(const pid_info_t *pid) {
     const pid_info_t key = {.user_pid = pid->user_pid, .ns = pid->ns};
 
-    return bpf_map_lookup_elem(&pid_samplers, &key);
+    const sampler_t *sampler = bpf_map_lookup_elem(&pid_samplers, &key);
+    if (sampler) {
+        return sampler;
+    }
+
+    const pid_info_t default_key = {};
+
+    return bpf_map_lookup_elem(&pid_samplers, &default_key);
 }
 
 // A trace this process starts takes its sampler's decision

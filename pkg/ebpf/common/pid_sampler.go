@@ -18,10 +18,16 @@ import (
 // trace id's last 8 bytes once the OpenTelemetry Go SDK shifts them right by one
 const ratioKeySpace = 1 << 63
 
+// alwaysOnSampler is parentbased_always_on written explicitly, so a process
+// configured with it does not fall back to the global sampler
+var alwaysOnSampler = BpfSamplerT{Threshold: ratioKeySpace, ParentBased: 1}
+
 // PIDSamplers keeps the namespace keys needed to remove samplers after processes exit.
 type PIDSamplers struct {
 	mu   sync.Mutex
 	keys map[app.PID]BpfPidInfoT
+	// whether the global sampler is stored under the all-zero key
+	globalWritten bool
 }
 
 // pidSampler returns the pid_samplers entry (bpf/maps/pid_samplers.h) of a
@@ -66,9 +72,16 @@ func (s *PIDSamplers) Write(m *ebpf.Map, pid app.PID, ns uint32, service, global
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := s.writeGlobal(m, global); err != nil {
+		return err
+	}
+
 	sampler, ok := pidSampler(service, global)
 	if !ok {
-		return s.delete(m, pid)
+		if !s.globalWritten {
+			return s.delete(m, pid)
+		}
+		sampler = alwaysOnSampler
 	}
 
 	key, err := pidSamplerKey(pid, ns)
@@ -90,7 +103,26 @@ func (s *PIDSamplers) Write(m *ebpf.Map, pid app.PID, ns uint32, service, global
 	return nil
 }
 
-// Delete leaves the process with the default sampler.
+// writeGlobal stores the global sampler for processes that have no entry yet,
+// such as short-lived ones started before OBI registers them
+func (s *PIDSamplers) writeGlobal(m *ebpf.Map, global *services.SamplerConfig) error {
+	if s.globalWritten {
+		return nil
+	}
+
+	sampler, ok := pidSampler(nil, global)
+	if !ok {
+		return nil
+	}
+	if err := m.Put(BpfPidInfoT{}, sampler); err != nil {
+		return fmt.Errorf("writing the global sampler: %w", err)
+	}
+	s.globalWritten = true
+
+	return nil
+}
+
+// Delete leaves the process with the global sampler.
 func (s *PIDSamplers) Delete(m *ebpf.Map, pid app.PID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

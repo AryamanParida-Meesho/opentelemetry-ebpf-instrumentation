@@ -28,11 +28,23 @@ static const u64 k_half_threshold = 1ULL << 62;
 
 static sampler_t test_sampler;
 static bool test_sampler_set;
+static sampler_t global_sampler;
+static bool global_sampler_set;
+
+static bool is_global_key(const pid_info_t *pid) {
+    return pid->host_pid == 0 && pid->user_pid == 0 && pid->ns == 0;
+}
 
 static void *lookup_test_sampler(void *map, const void *key) {
     const pid_info_t *pid = key;
-    if (map != &pid_samplers || !test_sampler_set || pid->host_pid != 0 ||
-        pid->user_pid != k_test_pid.user_pid || pid->ns != k_test_pid.ns) {
+    if (map != &pid_samplers) {
+        return NULL;
+    }
+    if (is_global_key(pid)) {
+        return global_sampler_set ? &global_sampler : NULL;
+    }
+    if (!test_sampler_set || pid->host_pid != 0 || pid->user_pid != k_test_pid.user_pid ||
+        pid->ns != k_test_pid.ns) {
         return NULL;
     }
 
@@ -155,6 +167,27 @@ static void test_process_without_sampler_keeps_remote_decision(void) {
     expect(tp.flags == 0, "a process without a sampler keeps the parent's decision");
 }
 
+static void test_process_without_sampler_takes_global_sampler(void) {
+    use_no_sampler();
+    global_sampler = (sampler_t){.threshold = k_half_threshold, .parent_based = 1};
+    global_sampler_set = true;
+    tp_info_t below = trace_with_low_bytes((k_half_threshold - 1) << 1);
+    tp_info_t at = trace_with_low_bytes(k_half_threshold << 1);
+
+    sample_new_trace_for_pid(&below, &k_test_pid);
+    sample_new_trace_for_pid(&at, &k_test_pid);
+
+    expect(below.flags == k_flag_sampled, "an unregistered process samples by the global sampler");
+    expect(at.flags == 0, "an unregistered process drops by the global sampler");
+
+    use_sampler(k_all_threshold, 1);
+    tp_info_t own = trace_with_low_bytes(k_half_threshold << 1);
+    sample_new_trace_for_pid(&own, &k_test_pid);
+    expect(own.flags == k_flag_sampled, "a process's own sampler wins over the global one");
+
+    global_sampler_set = false;
+}
+
 int main(void) {
     bpf_map_lookup_elem_hook = lookup_test_sampler;
 
@@ -165,6 +198,7 @@ int main(void) {
     test_parent_based_sampler_keeps_remote_decision();
     test_other_samplers_decide_remote_children();
     test_process_without_sampler_keeps_remote_decision();
+    test_process_without_sampler_takes_global_sampler();
 
     printf("OK: %s\n", __FILE__);
     return 0;
