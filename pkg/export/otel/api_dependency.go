@@ -33,8 +33,9 @@
 // Bounds (cannot regress into a leak):
 //   - traces per service instance: capped FIFO (evict oldest)
 //   - calls and entries per trace: capped (drop excess)
-//   - distinct (entry_api, entry_host, dst_api) per instance: capped
-//     (excess increments api_dependency_overflow_total instead)
+//   - distinct (entry_api, entry_host, dst_api) per instance, and distinct
+//     (entry_api, entry_host) for api_dependency_entry_total: capped (excess
+//     increments api_dependency_overflow_total instead)
 package otel
 
 import (
@@ -56,6 +57,10 @@ const (
 	APIDependencyTotal = "api_dependency_total"
 	// APIDependencyOverflow counts drops from the cardinality/pair cap.
 	APIDependencyOverflow = "api_dependency_overflow_total"
+	// APIDependencyEntry counts every entry span by API and the host it was
+	// sent to, including APIs that call nothing: callers' (server_address,
+	// dst_api) resolve to the service that serves (entry_host, entry_api).
+	APIDependencyEntry = "api_dependency_entry_total"
 
 	apiDepMaxTraces          = 16384 // traces remembered per service instance
 	apiDepMaxCallsPerTrace   = 64    // buffered egress calls per trace
@@ -122,6 +127,7 @@ type apiDepTracker struct {
 	ctx     context.Context
 	counter instrument.Int64Counter
 	overfl  instrument.Int64Counter
+	entries instrument.Int64Counter
 	now     func() time.Time
 
 	traces map[trace2.TraceID]*apiDepTrace
@@ -129,6 +135,7 @@ type apiDepTracker struct {
 	// waiting holds the traces that have calls not yet attributed.
 	waiting map[trace2.TraceID]struct{}
 	pairs   map[[3]string]struct{}
+	hosts   map[[2]string]struct{}
 
 	// cluster is the k8s cluster name, captured once from the first span's
 	// service metadata and emitted as a datapoint attribute so it survives
@@ -136,15 +143,17 @@ type apiDepTracker struct {
 	cluster string
 }
 
-func newAPIDepTracker(ctx context.Context, counter, overflow instrument.Int64Counter) *apiDepTracker {
+func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument.Int64Counter) *apiDepTracker {
 	return &apiDepTracker{
 		ctx:     ctx,
 		counter: counter,
 		overfl:  overflow,
+		entries: entries,
 		now:     time.Now,
 		traces:  map[trace2.TraceID]*apiDepTrace{},
 		waiting: map[trace2.TraceID]struct{}{},
 		pairs:   map[[3]string]struct{}{},
+		hosts:   map[[2]string]struct{}{},
 	}
 }
 
@@ -177,14 +186,18 @@ func (a *apiDepTracker) Span(span *request.Span) {
 		a.cluster = span.Service.Metadata[attr.K8sClusterName]
 	}
 	var records []apiDepRecord
+	var entry *apiDepEntry
 	if span.IsClientSpan() {
 		records = a.addEgressLocked(span)
 	} else {
-		records = a.addEntryLocked(span)
+		records, entry = a.addEntryLocked(span)
 	}
 	cluster := a.cluster
 	a.mu.Unlock()
 
+	if entry != nil {
+		a.recordEntry(entry, cluster)
+	}
 	a.record(records, cluster)
 }
 
@@ -209,7 +222,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span) []apiDepRecord {
 	return nil
 }
 
-func (a *apiDepTracker) addEntryLocked(span *request.Span) []apiDepRecord {
+func (a *apiDepTracker) addEntryLocked(span *request.Span) ([]apiDepRecord, *apiDepEntry) {
 	entry := apiDepEntry{
 		spanID: span.SpanID,
 		start:  span.RequestStart,
@@ -225,7 +238,7 @@ func (a *apiDepTracker) addEntryLocked(span *request.Span) []apiDepRecord {
 		alias.viaAlias = true
 		records = append(records, a.rememberEntryLocked(span.AliasTraceID, alias)...)
 	}
-	return records
+	return records, &entry
 }
 
 // rememberEntryLocked stores the entry for its trace and attributes the calls
@@ -413,6 +426,33 @@ func entryHost(span *request.Span) string {
 		return request.HostWithoutPort(span.RequestAuthority)
 	}
 	return request.HostWithoutPort(request.HostFromSchemeHost(span))
+}
+
+// recordEntry counts one entry span by API and the host it was sent to.
+func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string) {
+	if a.entries == nil {
+		return
+	}
+	key := [2]string{e.api, e.host}
+	a.mu.Lock()
+	_, known := a.hosts[key]
+	if !known {
+		if len(a.hosts) >= apiDepMaxPairs {
+			a.mu.Unlock()
+			a.overfl.Add(a.ctx, 1)
+			return
+		}
+		a.hosts[key] = struct{}{}
+	}
+	a.mu.Unlock()
+	attrs := []attribute.KeyValue{
+		attribute.String("entry_api", e.api),
+		attribute.String("entry_host", e.host),
+	}
+	if cluster != "" {
+		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
+	}
+	a.entries.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
 }
 
 func (a *apiDepTracker) record(records []apiDepRecord, cluster string) {

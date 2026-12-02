@@ -80,7 +80,7 @@ var testClock = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 func newTestTracker() (*apiDepTracker, *fakeCounter, *fakeCounter) {
 	c, o := &fakeCounter{}, &fakeCounter{}
-	tr := newAPIDepTracker(context.Background(), c, o)
+	tr := newAPIDepTracker(context.Background(), c, o, &fakeCounter{})
 	tr.now = func() time.Time { return testClock }
 	return tr, c, o
 }
@@ -376,4 +376,19 @@ func TestAPIDep_EntryHost(t *testing.T) {
 	require.Len(t, c.adds, 2)
 	assert.Equal(t, "order-service.prd.meesho.int", c.adds[0]["entry_host"])
 	assert.Equal(t, "order-grpc.prd.meesho.int", c.adds[1]["entry_host"])
+}
+
+func TestAPIDep_EntryCounterCountsEveryEntry(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	entries := tr.entries.(*fakeCounter)
+
+	leaf := serverSpan(tid(38), "/stock")
+	leaf.Statement = "http" + request.SchemeHostSeparator + "inventory.prd.meesho.int"
+	tr.Span(leaf) // an API that calls nothing
+	tr.Span(serverSpanWithAlias(tid(39), tid(40), "/work"))
+
+	assert.Empty(t, c.adds, "no calls, no dependency rows")
+	require.Len(t, entries.adds, 2, "one per entry span, alias not counted twice")
+	assert.Equal(t, "POST /stock", entries.adds[0]["entry_api"])
+	assert.Equal(t, "inventory.prd.meesho.int", entries.adds[0]["entry_host"])
 }
