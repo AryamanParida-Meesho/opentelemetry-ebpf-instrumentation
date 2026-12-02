@@ -73,8 +73,25 @@ func TestH2ClientSpanTakesAppTraceparentAfterMidConnectionAttach(t *testing.T) {
 	t.Logf("method resolved from call %d after attach", resolvedAt)
 }
 
-// A client span the kernel did tie to a request in the process keeps that trace.
-func TestH2ClientSpanKeepsInProcessTrace(t *testing.T) {
+// A client span the kernel tied to a request of the same trace keeps that
+// request as its parent.
+func TestH2ClientSpanKeepsInProcessParentOfSameTrace(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(1))), nil, 78, 1, request.EventTypeHTTPClient, true)
+	ev.Tp.TraceId = w3cTrace(1)
+	ev.Tp.ParentId = [8]uint8{5}
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, ev)
+	assert.Equal(t, w3cTrace(1), span.TraceID)
+	assert.Equal(t, trace.SpanID{5}, span.ParentSpanID)
+}
+
+// A proxy (Envoy) serves many requests per thread: the kernel can tie a call
+// to another request on the thread. The trace on the wire wins.
+func TestH2ClientSpanTakesWireTraceOverOtherRequest(t *testing.T) {
 	parseContext := NewEBPFParseContext(nil, nil, nil)
 	enc := &h2ConnEncoder{}
 	enc.enc = hpack.NewEncoder(&enc.buf)
@@ -83,7 +100,7 @@ func TestH2ClientSpanKeepsInProcessTrace(t *testing.T) {
 	ev.Tp.ParentId = [8]uint8{5}
 	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
 	span := completeH2(t, parseContext, ev)
-	assert.Equal(t, kernelTrace, span.TraceID)
+	assert.Equal(t, w3cTrace(1), span.TraceID)
 }
 
 // Java -> Java over gRPC: the server span keeps the kernel's id (calls on its

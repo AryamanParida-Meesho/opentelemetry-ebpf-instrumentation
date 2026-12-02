@@ -70,14 +70,19 @@ func wireTraceContextField(hf bhpack.HeaderField, name string) (wireTraceContext
 // applyH2WireContext reconciles an HTTP/2 span with the trace context the app
 // put on the wire.
 //
-// A client span the kernel could not tie to a request in the process takes the
-// app's traceparent: that is the trace its entry span joins on. A server span
-// keeps its own id, which calls made on its thread inherited, and records the
-// app's id as its alias — the inbound traceparent, or else the traceresponse
-// the app echoed when nothing came in.
+// A client span takes the app's traceparent when the kernel could not tie it
+// to a request in the process, or tied it to a request of another trace: the
+// trace on the wire is the one the callee and the entry span join on. A proxy
+// such as Envoy serves many requests per thread, so the thread's request is
+// not the one the call belongs to. A client span whose thread request shares
+// the wire's trace keeps that request as its parent.
+//
+// A server span keeps its own id, which calls made on its thread inherited, and
+// records the app's id as its alias — the inbound traceparent, or else the
+// traceresponse the app echoed when nothing came in.
 func applyH2WireContext(span *request.Span, tp wireTraceContext, alias trace.TraceID) {
 	if span.IsClientSpan() {
-		if tp.valid() && !span.ParentSpanID.IsValid() {
+		if tp.valid() && (!span.ParentSpanID.IsValid() || tp.traceID != span.TraceID) {
 			span.TraceID = tp.traceID
 			span.ParentSpanID = tp.spanID
 		}
