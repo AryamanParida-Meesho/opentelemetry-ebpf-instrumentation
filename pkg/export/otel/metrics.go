@@ -883,6 +883,7 @@ func (mr *MetricsReporter) setupAPIDependencyMeter(m *Metrics, meter instrument.
 		return fmt.Errorf("creating api dependency overflow counter: %w", err)
 	}
 	m.apiDep = newAPIDepTracker(m.ctx, counter, overflow)
+	m.apiDep.startSweeper()
 	return nil
 }
 

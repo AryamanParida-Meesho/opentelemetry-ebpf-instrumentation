@@ -6,6 +6,7 @@ package otel
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,9 +76,39 @@ func serverSpan(t trace2.TraceID, name string) *request.Span {
 	}
 }
 
+var testClock = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
 func newTestTracker() (*apiDepTracker, *fakeCounter, *fakeCounter) {
 	c, o := &fakeCounter{}, &fakeCounter{}
-	return newAPIDepTracker(context.Background(), c, o), c, o
+	tr := newAPIDepTracker(context.Background(), c, o)
+	tr.now = func() time.Time { return testClock }
+	return tr, c, o
+}
+
+// flush lets every waiting call reach its decision.
+func flush(tr *apiDepTracker) { tr.sweep(testClock.Add(time.Hour)) }
+
+func byDst(adds []map[string]string) map[string]map[string]string {
+	m := map[string]map[string]string{}
+	for _, a := range adds {
+		m[a["dst_api"]] = a
+	}
+	return m
+}
+
+func window(s *request.Span, start, end int64) *request.Span {
+	s.RequestStart, s.Start, s.End = start, start, end
+	return s
+}
+
+func withSpanID(s *request.Span, id, parent byte) *request.Span {
+	s.SpanID = sid(id)
+	if parent == 0 {
+		s.ParentSpanID = trace2.SpanID{}
+	} else {
+		s.ParentSpanID = sid(parent)
+	}
+	return s
 }
 
 func TestAPIDep_JoinsEgressToEntry(t *testing.T) {
@@ -89,13 +120,17 @@ func TestAPIDep_JoinsEgressToEntry(t *testing.T) {
 	assert.Empty(t, c.adds, "nothing recorded before the entry span arrives")
 
 	tr.Span(serverSpan(tid(1), "/checkout"))
+	require.Len(t, c.adds, 1, "the call naming the entry as parent counts at once")
+	flush(tr)
 	require.Len(t, c.adds, 2)
-	assert.Equal(t, "POST /checkout", c.adds[0]["entry_api"])
-	assert.Equal(t, "GET /inventory", c.adds[0]["dst_api"])
-	assert.Equal(t, "svc-b", c.adds[0]["server_address"])
-	assert.Equal(t, "w3c", c.adds[0]["parented"])
-	assert.Equal(t, "GET /stock", c.adds[1]["dst_api"])
-	assert.Equal(t, "inferred", c.adds[1]["parented"])
+	got := byDst(c.adds)
+	assert.Equal(t, "POST /checkout", got["GET /inventory"]["entry_api"])
+	assert.Equal(t, "svc-b", got["GET /inventory"]["server_address"])
+	assert.Equal(t, "w3c", got["GET /inventory"]["parented"])
+	assert.Equal(t, "span", got["GET /inventory"]["join"])
+	assert.Equal(t, "POST /checkout", got["GET /stock"]["entry_api"])
+	assert.Equal(t, "inferred", got["GET /stock"]["parented"])
+	assert.Equal(t, "trace", got["GET /stock"]["join"])
 }
 
 func TestAPIDep_TraceIsolation(t *testing.T) {
@@ -114,19 +149,20 @@ func TestAPIDep_TraceIsolation(t *testing.T) {
 func TestAPIDep_EntryWithoutEgressIsQuiet(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	tr.Span(serverSpan(tid(3), "/lonely"))
+	flush(tr)
 	assert.Empty(t, c.adds)
 }
 
-func TestAPIDep_PendingTraceCapEvictsOldest(t *testing.T) {
+func TestAPIDep_TraceCapEvictsOldest(t *testing.T) {
 	tr, c, _ := newTestTracker()
-	for i := 0; i < apiDepMaxPendingTraces+1; i++ {
+	for i := 0; i < apiDepMaxTraces+1; i++ {
 		tr.Span(clientSpan(tidN(i), "/x", "h", true))
 	}
 	// oldest trace evicted: its entry span now joins nothing
 	tr.Span(serverSpan(tidN(0), "/entry"))
 	assert.Empty(t, c.adds)
 	// newest trace still pending and flushable
-	tr.Span(serverSpan(tidN(apiDepMaxPendingTraces), "/entry"))
+	tr.Span(serverSpan(tidN(apiDepMaxTraces), "/entry"))
 	assert.Len(t, c.adds, 1)
 }
 
@@ -146,6 +182,7 @@ func TestAPIDep_InvalidTraceIgnored(t *testing.T) {
 	s := clientSpan(trace2.TraceID{}, "/x", "h", true)
 	tr.Span(s)
 	tr.Span(serverSpan(trace2.TraceID{}, "/entry"))
+	flush(tr)
 	assert.Empty(t, c.adds)
 }
 
@@ -168,14 +205,12 @@ func TestAPIDep_AliasJoinsEgressDeliveredFirst(t *testing.T) {
 	assert.Empty(t, c.adds)
 
 	tr.Span(serverSpanWithAlias(tid(10), tid(20), "/work"))
+	flush(tr)
 	require.Len(t, c.adds, 2)
-	byDst := map[string]map[string]string{}
-	for _, a := range c.adds {
-		byDst[a["dst_api"]] = a
-	}
-	assert.Equal(t, "alias", byDst["GET /work"]["parented"])
-	assert.Equal(t, "POST /work", byDst["GET /work"]["entry_api"])
-	assert.Equal(t, "inferred", byDst["GET /db"]["parented"])
+	got := byDst(c.adds)
+	assert.Equal(t, "alias", got["GET /work"]["parented"])
+	assert.Equal(t, "POST /work", got["GET /work"]["entry_api"])
+	assert.Equal(t, "inferred", got["GET /db"]["parented"])
 }
 
 func TestAPIDep_AliasJoinsEgressDeliveredLate(t *testing.T) {
@@ -186,11 +221,11 @@ func TestAPIDep_AliasJoinsEgressDeliveredLate(t *testing.T) {
 
 	tr.Span(clientSpan(tid(21), "/work", "svc-b", false))
 	tr.Span(clientSpan(tid(11), "/db", "mysql", true))
+	flush(tr)
 	require.Len(t, c.adds, 2)
-	assert.Equal(t, "alias", c.adds[0]["parented"])
-	assert.Equal(t, "GET /work", c.adds[0]["dst_api"])
-	assert.Equal(t, "w3c", c.adds[1]["parented"])
-	assert.Equal(t, "GET /db", c.adds[1]["dst_api"])
+	got := byDst(c.adds)
+	assert.Equal(t, "alias", got["GET /work"]["parented"])
+	assert.Equal(t, "w3c", got["GET /db"]["parented"])
 }
 
 func TestAPIDep_AliasCountsEachCallOnce(t *testing.T) {
@@ -199,6 +234,7 @@ func TestAPIDep_AliasCountsEachCallOnce(t *testing.T) {
 	tr.Span(clientSpan(tid(22), "/work", "svc-b", false))
 	tr.Span(serverSpanWithAlias(tid(12), tid(22), "/work"))
 	tr.Span(clientSpan(tid(22), "/work", "svc-b", false)) // second call, delivered late
+	flush(tr)
 	assert.Len(t, c.adds, 2, "one count per egress call, whichever side arrives first")
 }
 
@@ -209,4 +245,135 @@ func TestAPIDep_NoAliasKeepsExistingLabels(t *testing.T) {
 	tr.Span(serverSpan(tid(13), "/entry"))
 	require.Len(t, c.adds, 1)
 	assert.Equal(t, "w3c", c.adds[0]["parented"])
+}
+
+// A self-call lands on the same instance: /x calls its own /y. The calls carry
+// no parent (async Java), so only the time windows can place them.
+func TestAPIDep_SelfCallByWindow(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	T := tid(30)
+
+	tr.Span(window(clientSpan(T, "/db", "mysql", false), 5, 10))    // /x, before calling /y
+	tr.Span(window(clientSpan(T, "/leaf", "svc-z", false), 30, 40)) // /y's own call
+	tr.Span(withSpanID(window(serverSpan(T, "/y"), 20, 60), 2, 0))  // inner entry ends first
+	tr.Span(window(clientSpan(T, "/y", "self", false), 15, 65))     // /x -> /y
+	tr.Span(withSpanID(window(serverSpan(T, "/x"), 0, 100), 1, 0))  // outer entry
+	flush(tr)
+
+	require.Len(t, c.adds, 3)
+	got := byDst(c.adds)
+	assert.Equal(t, "POST /x", got["GET /db"]["entry_api"])
+	assert.Equal(t, "POST /x", got["GET /y"]["entry_api"], "the call to /y holds /y, so it is /x's")
+	assert.Equal(t, "POST /y", got["GET /leaf"]["entry_api"])
+	for _, a := range c.adds {
+		assert.Equal(t, "window", a["join"])
+	}
+}
+
+// The same self-call from Go: every call names its entry, so no waiting.
+func TestAPIDep_SelfCallBySpan(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	T := tid(31)
+
+	tr.Span(withSpanID(clientSpan(T, "/db", "mysql", true), 9, 1))
+	tr.Span(withSpanID(clientSpan(T, "/leaf", "svc-z", true), 8, 2))
+	tr.Span(withSpanID(serverSpan(T, "/y"), 2, 7))
+	tr.Span(withSpanID(clientSpan(T, "/y", "self", true), 7, 1))
+	tr.Span(withSpanID(serverSpan(T, "/x"), 1, 0))
+
+	require.Len(t, c.adds, 3, "all counted without a sweep")
+	got := byDst(c.adds)
+	assert.Equal(t, "POST /x", got["GET /db"]["entry_api"])
+	assert.Equal(t, "POST /x", got["GET /y"]["entry_api"])
+	assert.Equal(t, "POST /y", got["GET /leaf"]["entry_api"])
+	for _, a := range c.adds {
+		assert.Equal(t, "span", a["join"])
+	}
+}
+
+// Parallel fan-out into one instance with different APIs: a call that both
+// sibling windows hold is never guessed.
+func TestAPIDep_ParallelSiblingsAmbiguous(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	T := tid(32)
+
+	tr.Span(window(clientSpan(T, "/shared", "svc-z", false), 20, 90))
+	tr.Span(window(clientSpan(T, "/only-b2", "svc-z", false), 102, 108))
+	tr.Span(withSpanID(window(serverSpan(T, "/b1"), 0, 100), 1, 0))
+	tr.Span(withSpanID(window(serverSpan(T, "/b2"), 10, 110), 2, 0))
+	flush(tr)
+
+	require.Len(t, c.adds, 2)
+	got := byDst(c.adds)
+	assert.Equal(t, "AMBIGUOUS", got["GET /shared"]["entry_api"])
+	assert.Equal(t, "ambiguous", got["GET /shared"]["join"])
+	assert.Equal(t, "POST /b2", got["GET /only-b2"]["entry_api"])
+}
+
+// Parallel fan-out with the same API: whichever sibling it was, the answer is
+// the same, so it is counted.
+func TestAPIDep_ParallelSiblingsSameAPI(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	T := tid(33)
+
+	tr.Span(window(clientSpan(T, "/item", "svc-z", false), 20, 90))
+	tr.Span(withSpanID(window(serverSpan(T, "/batch"), 0, 100), 1, 0))
+	tr.Span(withSpanID(window(serverSpan(T, "/batch"), 10, 110), 2, 0))
+	flush(tr)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /batch", c.adds[0]["entry_api"])
+	assert.Equal(t, "trace", c.adds[0]["join"])
+}
+
+// Calls naming a parent from another process (a foreign wire span id) wait the
+// settle period, then go by window.
+func TestAPIDep_ForeignParentSettles(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	T := tid(34)
+
+	tr.Span(withSpanID(window(clientSpan(T, "/x", "svc-x", true), 10, 20), 9, 77))
+	tr.Span(withSpanID(window(serverSpan(T, "/entry"), 0, 50), 1, 0))
+	tr.sweep(testClock.Add(apiDepSettle / 2))
+	assert.Empty(t, c.adds, "still settling")
+	tr.sweep(testClock.Add(apiDepSettle))
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /entry", c.adds[0]["entry_api"])
+	assert.Equal(t, "w3c", c.adds[0]["parented"])
+}
+
+// A fire-and-forget call made after the response is held by no window: it is
+// attributed by trace alone once the wait is over.
+func TestAPIDep_FireAndForgetAfterResponse(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	T := tid(35)
+
+	tr.Span(withSpanID(window(serverSpan(T, "/entry"), 0, 50), 1, 0))
+	tr.Span(window(clientSpan(T, "/audit", "svc-a", false), 60, 70))
+	tr.sweep(testClock.Add(apiDepMaxWait / 2))
+	assert.Empty(t, c.adds, "an entry holding it may still be open")
+	tr.sweep(testClock.Add(apiDepMaxWait))
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /entry", c.adds[0]["entry_api"])
+	assert.Equal(t, "trace", c.adds[0]["join"])
+}
+
+func TestAPIDep_EntryHost(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	h1 := serverSpan(tid(36), "/orders")
+	h1.Statement = "http" + request.SchemeHostSeparator + "order-service.prd.meesho.int:8080"
+	tr.Span(clientSpan(tid(36), "/stock", "svc-b", true))
+	tr.Span(h1)
+
+	g := serverSpan(tid(37), "/orders")
+	g.Type = request.EventTypeGRPC
+	g.Path = "/pkg.Orders/Get"
+	g.RequestAuthority = "order-grpc.prd.meesho.int:443"
+	tr.Span(clientSpan(tid(37), "/stock", "svc-b", true))
+	tr.Span(g)
+
+	require.Len(t, c.adds, 2)
+	assert.Equal(t, "order-service.prd.meesho.int", c.adds[0]["entry_host"])
+	assert.Equal(t, "order-grpc.prd.meesho.int", c.adds[1]["entry_host"])
 }
