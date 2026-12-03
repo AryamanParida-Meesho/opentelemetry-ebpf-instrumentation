@@ -72,6 +72,8 @@ const (
 	apiDepMaxTraces          = 16384 // traces remembered per service instance
 	apiDepMaxCallsPerTrace   = 64    // buffered egress calls per trace
 	apiDepMaxEntriesPerTrace = 16    // entry spans remembered per trace
+	apiDepMaxLinksPerTrace   = 32    // internal spans remembered per trace
+	apiDepMaxLinkDepth       = 8     // internal spans followed up to an entry
 	apiDepMaxPairs           = 2048  // distinct label pairs per instance
 	apiDepMaxEntryKeys       = 8192  // distinct entry label sets per instance (callers multiply them)
 
@@ -127,6 +129,9 @@ func (e *apiDepEntry) contains(c *apiDepCall) bool {
 type apiDepTrace struct {
 	calls   []apiDepCall
 	entries []apiDepEntry
+	// links maps an internal span (e.g. one the app's OTel SDK started) to its
+	// parent, so a call made inside it is credited to the request above it
+	links map[trace2.SpanID]trace2.SpanID
 	// lastEntry is when the trace's latest entry arrived: a sibling entry
 	// that also holds a call may arrive shortly after.
 	lastEntry time.Time
@@ -230,10 +235,13 @@ func (a *apiDepTracker) Span(span *request.Span) {
 	a.mu.Lock()
 	var records []apiDepRecord
 	var entry *apiDepEntry
-	if span.IsClientSpan() {
+	switch {
+	case span.IsClientSpan():
 		records = a.addEgressLocked(span, peer)
-	} else {
+	case isEntrySpan(span):
 		records, entry = a.addEntryLocked(span, peer)
+	default:
+		records = a.addLinkLocked(span)
 	}
 	a.mu.Unlock()
 
@@ -241,6 +249,17 @@ func (a *apiDepTracker) Span(span *request.Span) {
 		a.recordEntry(entry, cluster, local)
 	}
 	a.record(records, cluster, local)
+}
+
+// isEntrySpan says whether a span is a request into the service (server) or a
+// message it consumes. Internal spans, such as those an app's OTel SDK starts,
+// are not entries: they only link calls to the request above them.
+func isEntrySpan(span *request.Span) bool {
+	switch span.ServiceGraphKind() {
+	case "SPAN_KIND_SERVER", "SPAN_KIND_CONSUMER":
+		return true
+	}
+	return false
 }
 
 // learnLocal finds this instance's zone from its own IP: the server span's
@@ -298,7 +317,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace) 
 		parented:   span.ParentSpanID.IsValid(),
 	}
 	t := a.traceLocked(span.TraceID)
-	if e := entryBySpan(t.entries, call.parentID); e != nil {
+	if e := t.entryFor(call.parentID); e != nil {
 		return []apiDepRecord{{entry: *e, call: call, join: joinSpan}}
 	}
 	if len(t.calls) < apiDepMaxCallsPerTrace {
@@ -337,17 +356,47 @@ func (a *apiDepTracker) rememberEntryLocked(id trace2.TraceID, entry apiDepEntry
 	}
 	t.lastEntry = a.now()
 
+	if entry.viaAlias {
+		return nil
+	}
+	return t.takeCallsUnder(entry.spanID)
+}
+
+// takeCallsUnder attributes the waiting calls whose parent is the span, or an
+// internal span below it, to that span's entry
+func (t *apiDepTrace) takeCallsUnder(span trace2.SpanID) []apiDepRecord {
 	var records []apiDepRecord
 	kept := t.calls[:0]
 	for _, c := range t.calls {
-		if c.parentID.IsValid() && c.parentID == entry.spanID && !entry.viaAlias {
-			records = append(records, apiDepRecord{entry: entry, call: c, join: joinSpan})
+		if e := t.entryFor(c.parentID); c.parentID.IsValid() && e != nil && e.spanID == span {
+			records = append(records, apiDepRecord{entry: *e, call: c, join: joinSpan})
 			continue
 		}
 		kept = append(kept, c)
 	}
 	t.calls = kept
 	return records
+}
+
+// addLinkLocked remembers an internal span under its parent; calls already
+// waiting under it may now reach their entry
+func (a *apiDepTracker) addLinkLocked(span *request.Span) []apiDepRecord {
+	if !span.ParentSpanID.IsValid() {
+		return nil
+	}
+	t := a.traceLocked(span.TraceID)
+	if t.links == nil {
+		t.links = map[trace2.SpanID]trace2.SpanID{}
+	}
+	if len(t.links) >= apiDepMaxLinksPerTrace {
+		return nil
+	}
+	t.links[span.SpanID] = span.ParentSpanID
+	e := t.entryFor(span.SpanID)
+	if e == nil {
+		return nil
+	}
+	return t.takeCallsUnder(e.spanID)
 }
 
 // traceLocked returns the trace's state, creating it (and evicting the oldest
@@ -407,7 +456,7 @@ func (a *apiDepTracker) sweep(now time.Time) {
 // carries may also be a span id from another process (a foreign wire id).
 func attributeWaiting(t *apiDepTrace, c apiDepCall, now time.Time) (rec *apiDepRecord, done bool) {
 	entries := t.entries
-	if e := entryBySpan(entries, c.parentID); e != nil {
+	if e := t.entryFor(c.parentID); e != nil {
 		return &apiDepRecord{entry: *e, call: c, join: joinSpan}, true
 	}
 	waited := now.Sub(c.arrived)
@@ -487,6 +536,22 @@ func sameAPI(entries []apiDepEntry) bool {
 		}
 	}
 	return true
+}
+
+// entryFor is the entry span a call with this parent belongs to, following
+// internal spans up to it
+func (t *apiDepTrace) entryFor(parent trace2.SpanID) *apiDepEntry {
+	for range apiDepMaxLinkDepth {
+		if e := entryBySpan(t.entries, parent); e != nil {
+			return e
+		}
+		next, ok := t.links[parent]
+		if !ok {
+			return nil
+		}
+		parent = next
+	}
+	return nil
 }
 
 func entryBySpan(entries []apiDepEntry, parent trace2.SpanID) *apiDepEntry {

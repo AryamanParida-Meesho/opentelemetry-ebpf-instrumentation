@@ -392,3 +392,44 @@ func TestAPIDep_EntryCounterCountsEveryEntry(t *testing.T) {
 	assert.Equal(t, "POST /stock", entries.adds[0]["entry_api"])
 	assert.Equal(t, "inventory.prd.meesho.int", entries.adds[0]["entry_host"])
 }
+
+// internalSpan is a span the app's own OTel SDK started under parent
+func internalSpan(t trace2.TraceID, name string, id, parent byte) *request.Span {
+	return &request.Span{
+		Type:         request.EventTypeManualSpan,
+		SpanKind:     trace2.SpanKindInternal,
+		Method:       name,
+		Path:         name,
+		TraceID:      t,
+		SpanID:       sid(id),
+		ParentSpanID: sid(parent),
+	}
+}
+
+func TestAPIDep_InternalSpansLinkCallsToTheirRequest(t *testing.T) {
+	for _, order := range []string{"call first", "entry first", "internal last"} {
+		t.Run(order, func(t *testing.T) {
+			tr, c, _ := newTestTracker()
+			entries := tr.entries.(*fakeCounter)
+			entry := withSpanID(serverSpan(tid(70), "/images"), 7, 0)
+			sdk := internalSpan(tid(70), "storage.Object.Reader", 20, 7)
+			call := withSpanID(clientSpan(tid(70), "/bucket", "storage.googleapis.com", true), 21, 20)
+
+			spans := map[string][]*request.Span{
+				"call first":    {call, sdk, entry},
+				"entry first":   {entry, sdk, call},
+				"internal last": {entry, call, sdk},
+			}[order]
+			for _, s := range spans {
+				tr.Span(s)
+			}
+			flush(tr)
+
+			require.Len(t, c.adds, 1)
+			assert.Equal(t, "POST /images", c.adds[0]["entry_api"], "the call belongs to the request, not the SDK span")
+			assert.Equal(t, "span", c.adds[0]["join"])
+			require.Len(t, entries.adds, 1, "the SDK span is not an entry")
+			assert.Equal(t, "POST /images", entries.adds[0]["entry_api"])
+		})
+	}
+}
