@@ -912,6 +912,8 @@ func (mr *MetricsReporter) apiDepPlacer() *apiDepPlacer {
 			}
 		}
 		mr.apiDepPlace.placer = newAPIDepPlacer(store)
+		mr.log.Info("api_dependency: peer placement", "kubernetes_store", store != nil,
+			"cluster_cidrs", len(mr.apiDepPlace.placer.cidrs))
 	})
 
 	return mr.apiDepPlace.placer

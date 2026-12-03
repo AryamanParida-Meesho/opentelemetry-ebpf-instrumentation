@@ -44,6 +44,7 @@ package otel
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -161,6 +162,8 @@ type apiDepTracker struct {
 	// from the first span whose local IP it resolves.
 	placer *apiDepPlacer
 	local  apiDepPlace
+	// loggedLocal makes the first local lookup visible in the logs
+	loggedLocal bool
 }
 
 func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument.Int64Counter, placer *apiDepPlacer) *apiDepTracker {
@@ -239,6 +242,15 @@ func (a *apiDepTracker) learnLocal(span *request.Span, cluster string) apiDepPla
 		ip = span.Peer
 	}
 	local := a.placer.place(ip, cluster)
+
+	a.mu.Lock()
+	first := !a.loggedLocal
+	a.loggedLocal = true
+	a.mu.Unlock()
+	if first {
+		slog.Info("api_dependency: instance placement", "service", span.Service.UID.Name,
+			"local_ip", ip, "zone", local.zone, "workload", local.workload)
+	}
 	if local.zone == "" {
 		return local
 	}
