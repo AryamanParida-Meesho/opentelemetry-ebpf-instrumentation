@@ -6,6 +6,7 @@ package otel
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,4 +143,22 @@ func TestAPIDep_CountersNameTheirInstance(t *testing.T) {
 		"the same labels from two pods are two series, not one overwritten counter")
 	assert.Equal(t, "svc.pod-a.app", entriesA.adds[0]["service.instance.id"])
 	assert.Equal(t, "svc.pod-b.app", entriesB.adds[0]["service.instance.id"])
+}
+
+func TestAPIDep_CountersNameTheirEpoch(t *testing.T) {
+	before, cBefore, _ := newTestTracker()
+	time.Sleep(time.Microsecond)
+	after, cAfter, _ := newTestTracker()
+
+	for _, tr := range []*apiDepTracker{before, after} {
+		tr.Span(clientSpan(tid(61), "/stock", "stock.prd.meesho.int", true))
+		tr.Span(serverSpan(tid(61), "/orders"))
+	}
+
+	require.Len(t, cBefore.adds, 1)
+	require.Len(t, cAfter.adds, 1)
+	assert.NotEmpty(t, cBefore.adds[0][apiDepEpochLabel])
+	assert.NotEqual(t, cBefore.adds[0][apiDepEpochLabel], cAfter.adds[0][apiDepEpochLabel],
+		"counters restarted from zero are new series, not a hidden reset of the old ones")
+	assert.Equal(t, after.epoch, after.entries.(*fakeCounter).adds[0][apiDepEpochLabel])
 }

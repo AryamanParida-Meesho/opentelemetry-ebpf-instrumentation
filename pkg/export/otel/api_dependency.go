@@ -8,7 +8,8 @@
 //	api_dependency_total{entry_api, entry_host, dst_api, server_address, parented, join}
 //
 // Every counter carries service.instance.id (service_instance_id after
-// remote-write): each pod of a service owns its own cumulative series. Both
+// remote-write) and epoch: each pod of a service, in each life of its
+// counters, owns its own cumulative series. The hub vmagent sums both away. Both
 // counters also carry the zone and region of the emitting instance, and
 // api_dependency_entry_total the caller's cluster, zone and workload
 // (api_dependency_place.go).
@@ -47,6 +48,7 @@ package otel
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -86,6 +88,15 @@ const (
 	apiDepSweepInterval = time.Second
 
 	apiDepAmbiguous = "AMBIGUOUS"
+
+	// apiDepEpochLabel names one life of a tracker's counters. A restarted
+	// Beyla, or a restarted app process in the same pod, starts counters from
+	// zero under the same labels; when the first export after the restart
+	// already exceeds the last one before it (an idle service), the reset is
+	// invisible and the traffic is lost. A per-tracker epoch makes the new
+	// counters new series instead. Like service_instance_id it only lives in
+	// transit: the hub vmagent sums it away.
+	apiDepEpochLabel = "epoch"
 
 	joinSpan      = "span"
 	joinTrace     = "trace"
@@ -175,6 +186,8 @@ type apiDepTracker struct {
 	local  apiDepPlace
 	// loggedLocal makes the first local lookup visible in the logs
 	loggedLocal bool
+	// epoch tells these counters from earlier ones with the same labels
+	epoch string
 }
 
 func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument.Int64Counter, placer *apiDepPlacer) *apiDepTracker {
@@ -189,6 +202,7 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		pairs:   map[[3]string]struct{}{},
 		hosts:   map[apiDepEntryKey]struct{}{},
 		placer:  placer,
+		epoch:   strconv.FormatInt(time.Now().UnixNano(), 36),
 	}
 }
 
@@ -606,7 +620,7 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	if cluster != "" {
 		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
 	}
-	attrs = appendIfSet(attrs, string(attr.ServiceInstanceID.OTEL()), instance)
+	attrs = a.appendIdentity(attrs, instance)
 	attrs = appendLocal(attrs, local)
 	attrs = appendIfSet(attrs, "client_cluster", e.client.cluster)
 	attrs = appendIfSet(attrs, "client_zone", e.client.zone)
@@ -623,8 +637,15 @@ func (a *apiDepTracker) record(records []apiDepRecord, cluster string, local api
 // countOverflow counts a drop from the label-set caps, per instance like the
 // counters themselves.
 func (a *apiDepTracker) countOverflow(instance string) {
-	attrs := appendIfSet(nil, string(attr.ServiceInstanceID.OTEL()), instance)
+	attrs := a.appendIdentity(nil, instance)
 	a.overfl.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
+}
+
+// appendIdentity adds who owns the series: the service instance (pod) and
+// the counters' epoch. The hub vmagent sums both away before storage.
+func (a *apiDepTracker) appendIdentity(attrs []attribute.KeyValue, instance string) []attribute.KeyValue {
+	attrs = appendIfSet(attrs, string(attr.ServiceInstanceID.OTEL()), instance)
+	return append(attrs, attribute.String(apiDepEpochLabel, a.epoch))
 }
 
 // appendLocal adds the emitting instance's zone and region.
@@ -676,7 +697,7 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDep
 	if cluster != "" {
 		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
 	}
-	attrs = appendIfSet(attrs, string(attr.ServiceInstanceID.OTEL()), instance)
+	attrs = a.appendIdentity(attrs, instance)
 	attrs = appendLocal(attrs, local)
 	attrs = appendIfSet(attrs, "server_workload", r.call.server.workload)
 	attrs = appendIfSet(attrs, "server_zone", r.call.server.zone)
