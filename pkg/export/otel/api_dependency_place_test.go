@@ -120,3 +120,26 @@ func TestParseClusterCIDRs(t *testing.T) {
 	assert.Equal(t, apiDepClusterCIDR{prefix: netip.MustParsePrefix("10.48.0.0/14"), cluster: "demand"}, got[0])
 	assert.Equal(t, netip.MustParsePrefix("10.32.0.0/14"), got[1].prefix, "host bits are masked")
 }
+
+func TestAPIDep_CountersNameTheirInstance(t *testing.T) {
+	podA, cA, _ := newTestTracker()
+	podB, cB, _ := newTestTracker()
+	entriesA, entriesB := podA.entries.(*fakeCounter), podB.entries.(*fakeCounter)
+
+	for tr, pod := range map[*apiDepTracker]string{podA: "svc.pod-a.app", podB: "svc.pod-b.app"} {
+		call := clientSpan(tid(60), "/stock", "stock.prd.meesho.int", true)
+		call.Service.UID.Instance = pod
+		entry := serverSpan(tid(60), "/orders")
+		entry.Service.UID.Instance = pod
+		tr.Span(call)
+		tr.Span(entry)
+	}
+
+	require.Len(t, cA.adds, 1)
+	require.Len(t, cB.adds, 1)
+	assert.Equal(t, "svc.pod-a.app", cA.adds[0]["service.instance.id"])
+	assert.Equal(t, "svc.pod-b.app", cB.adds[0]["service.instance.id"],
+		"the same labels from two pods are two series, not one overwritten counter")
+	assert.Equal(t, "svc.pod-a.app", entriesA.adds[0]["service.instance.id"])
+	assert.Equal(t, "svc.pod-b.app", entriesB.adds[0]["service.instance.id"])
+}

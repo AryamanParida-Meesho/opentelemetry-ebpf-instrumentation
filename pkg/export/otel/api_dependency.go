@@ -7,7 +7,9 @@
 //
 //	api_dependency_total{entry_api, entry_host, dst_api, server_address, parented, join}
 //
-// Both counters also carry the zone and region of the emitting instance, and
+// Every counter carries service.instance.id (service_instance_id after
+// remote-write): each pod of a service owns its own cumulative series. Both
+// counters also carry the zone and region of the emitting instance, and
 // api_dependency_entry_total the caller's cluster, zone and workload
 // (api_dependency_place.go).
 //
@@ -157,6 +159,10 @@ type apiDepTracker struct {
 	// service metadata and emitted as a datapoint attribute so it survives
 	// Prometheus remote-write (resource attributes do not).
 	cluster string
+	// instance is the service instance (pod) the counters belong to, also a
+	// datapoint attribute: without it, the pods of one service write the
+	// same series and their cumulative values overwrite each other.
+	instance string
 
 	// placer resolves peer IPs; local is this instance's own place, learned
 	// from the first span whose local IP it resolves.
@@ -208,6 +214,9 @@ func (a *apiDepTracker) Span(span *request.Span) {
 	a.mu.Lock()
 	if a.cluster == "" {
 		a.cluster = span.Service.Metadata[attr.K8sClusterName]
+	}
+	if a.instance == "" {
+		a.instance = span.Service.UID.Instance
 	}
 	cluster, local := a.cluster, a.local
 	a.mu.Unlock()
@@ -514,11 +523,12 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	}
 	key := apiDepEntryKey{api: e.api, host: e.host, client: e.client}
 	a.mu.Lock()
+	instance := a.instance
 	_, known := a.hosts[key]
 	if !known {
 		if len(a.hosts) >= apiDepMaxEntryKeys {
 			a.mu.Unlock()
-			a.overfl.Add(a.ctx, 1)
+			a.countOverflow(instance)
 			return
 		}
 		a.hosts[key] = struct{}{}
@@ -531,6 +541,7 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	if cluster != "" {
 		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
 	}
+	attrs = appendIfSet(attrs, string(attr.ServiceInstanceID.OTEL()), instance)
 	attrs = appendLocal(attrs, local)
 	attrs = appendIfSet(attrs, "client_cluster", e.client.cluster)
 	attrs = appendIfSet(attrs, "client_zone", e.client.zone)
@@ -542,6 +553,13 @@ func (a *apiDepTracker) record(records []apiDepRecord, cluster string, local api
 	for i := range records {
 		a.recordPair(&records[i], cluster, local)
 	}
+}
+
+// countOverflow counts a drop from the label-set caps, per instance like the
+// counters themselves.
+func (a *apiDepTracker) countOverflow(instance string) {
+	attrs := appendIfSet(nil, string(attr.ServiceInstanceID.OTEL()), instance)
+	a.overfl.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
 }
 
 // appendLocal adds the emitting instance's zone and region.
@@ -564,11 +582,12 @@ func appendIfSet(attrs []attribute.KeyValue, key, value string) []attribute.KeyV
 func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDepPlace) {
 	key := [3]string{r.entry.api, r.entry.host, r.call.dstAPI}
 	a.mu.Lock()
+	instance := a.instance
 	_, known := a.pairs[key]
 	if !known {
 		if len(a.pairs) >= apiDepMaxPairs {
 			a.mu.Unlock()
-			a.overfl.Add(a.ctx, 1)
+			a.countOverflow(instance)
 			return
 		}
 		a.pairs[key] = struct{}{}
@@ -592,6 +611,7 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDep
 	if cluster != "" {
 		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
 	}
+	attrs = appendIfSet(attrs, string(attr.ServiceInstanceID.OTEL()), instance)
 	attrs = appendLocal(attrs, local)
 	attrs = appendIfSet(attrs, "server_workload", r.call.server.workload)
 	attrs = appendIfSet(attrs, "server_zone", r.call.server.zone)
