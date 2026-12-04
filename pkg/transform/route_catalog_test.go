@@ -116,7 +116,9 @@ func TestRouteCatalogConfigDefaults(t *testing.T) {
 	assert.Equal(t, "http://catalog", cloned.Catalog.URL)
 
 	md := &procEventMetadataDecorator{}
-	WithRouteCatalog(&RouteCatalogConfig{})(md)
+	WithRouteCatalog(nil)(md)
+	assert.Nil(t, md.routeCatalog, "no routes config, no client")
+	WithRouteCatalog(&RoutesConfig{})(md)
 	assert.Nil(t, md.routeCatalog, "no URL, no client")
 }
 
@@ -179,7 +181,7 @@ func TestDecoratorFollowsProcessesByPodLabels(t *testing.T) {
 		unsubscribeObserver: store.Unsubscribe,
 		tracker:             newPidContainerTracker(),
 	}
-	WithRouteCatalog(&RouteCatalogConfig{URL: catalogSrv.URL})(dec)
+	WithRouteCatalog(&RoutesConfig{Catalog: RouteCatalogConfig{URL: catalogSrv.URL}})(dec)
 	require.NotNil(t, dec.routeCatalog)
 
 	outputCh := dec.output.Subscribe()

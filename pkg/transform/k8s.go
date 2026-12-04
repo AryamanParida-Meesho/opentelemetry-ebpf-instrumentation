@@ -159,14 +159,16 @@ type ProcEventOption func(*procEventMetadataDecorator)
 
 // WithRouteCatalog makes the decorator follow every process with a pod by the
 // pod's service and env labels, so the route catalog client keeps that
-// service's routes (routes.catalog) on the process while it runs.
-func WithRouteCatalog(cfg *RouteCatalogConfig) ProcEventOption {
+// service's routes (routes.catalog) on the process while it runs. It takes the
+// routes configuration as is: a nil config, or one without a catalog URL,
+// leaves the decorator unchanged.
+func WithRouteCatalog(rc *RoutesConfig) ProcEventOption {
 	return func(md *procEventMetadataDecorator) {
-		if !cfg.Enabled() {
+		if rc == nil || !rc.Catalog.Enabled() {
 			return
 		}
-		md.routeCatalog = cfg.client()
-		md.catalogServiceLabel, md.catalogEnvLabel = cfg.labels()
+		md.routeCatalog = rc.Catalog.client()
+		md.catalogServiceLabel, md.catalogEnvLabel = rc.Catalog.labels()
 	}
 }
 
