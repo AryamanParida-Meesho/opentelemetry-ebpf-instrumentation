@@ -21,6 +21,7 @@ import (
 	maps2 "go.opentelemetry.io/obi/pkg/internal/helpers/maps"
 	isync "go.opentelemetry.io/obi/pkg/internal/helpers/sync"
 	ikube "go.opentelemetry.io/obi/pkg/internal/kube"
+	"go.opentelemetry.io/obi/pkg/internal/transform/route/catalog"
 	"go.opentelemetry.io/obi/pkg/kube"
 	"go.opentelemetry.io/obi/pkg/kube/kubecache"
 	"go.opentelemetry.io/obi/pkg/kube/kubecache/informer"
@@ -145,11 +146,28 @@ func KubeProcessEventDecoratorProvider(
 	ctxInfo *global.ContextInfo,
 	cfg *KubernetesDecorator,
 	input, output *msg.Queue[exec.ProcessEvent],
+	opts ...ProcEventOption,
 ) swarm.InstanceFunc {
 	return KubeProcessEventDecoratorProviderWithMetadataProvider(&metadata.MetadataProvider{
 		K8sInformer:   ctxInfo.K8sInformer,
 		CloudMetadata: metadata.CloudMetadataConfig{DetectionEnabled: true},
-	}, cfg, input, output)
+	}, cfg, input, output, opts...)
+}
+
+// ProcEventOption adds an optional feature to the Kubernetes process event decorator.
+type ProcEventOption func(*procEventMetadataDecorator)
+
+// WithRouteCatalog makes the decorator follow every process with a pod by the
+// pod's service and env labels, so the route catalog client keeps that
+// service's routes (routes.catalog) on the process while it runs.
+func WithRouteCatalog(cfg *RouteCatalogConfig) ProcEventOption {
+	return func(md *procEventMetadataDecorator) {
+		if !cfg.Enabled() {
+			return
+		}
+		md.routeCatalog = cfg.client()
+		md.catalogServiceLabel, md.catalogEnvLabel = cfg.labels()
+	}
 }
 
 // KubeProcessEventDecoratorProviderWithMetadataProvider applies the provider's cloud detection
@@ -158,6 +176,7 @@ func KubeProcessEventDecoratorProviderWithMetadataProvider(
 	provider *metadata.MetadataProvider,
 	cfg *KubernetesDecorator,
 	input, output *msg.Queue[exec.ProcessEvent],
+	opts ...ProcEventOption,
 ) swarm.InstanceFunc {
 	return func(ctx context.Context) (swarm.RunFunc, error) {
 		if !provider.K8sInformer.IsKubeEnabled() {
@@ -180,6 +199,9 @@ func KubeProcessEventDecoratorProviderWithMetadataProvider(
 			subscribeObserver:   store.Subscribe,
 			unsubscribeObserver: store.Unsubscribe,
 			tracker:             newPidContainerTracker(),
+		}
+		for _, opt := range opts {
+			opt(decorator)
 		}
 
 		decorator.log.Debug("starting KubeDecoratorProvider")
@@ -251,6 +273,11 @@ type procEventMetadataDecorator struct {
 	subscribeObserver   func(meta.Observer)
 	unsubscribeObserver func(meta.Observer)
 	tracker             *pidContainerTracker
+
+	// routeCatalog is nil unless routes.catalog is set
+	routeCatalog        *catalog.Client
+	catalogServiceLabel string
+	catalogEnvLabel     string
 }
 
 type pidContainerTracker struct {
@@ -348,6 +375,10 @@ func (md *procEventMetadataDecorator) k8sLoop(ctx context.Context) {
 	// output channel must be closed so later stages in the pipeline can finish in cascade
 	defer md.output.Close()
 
+	if md.routeCatalog != nil {
+		go md.routeCatalog.Run(ctx)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -393,7 +424,9 @@ func (md *procEventMetadataDecorator) signalPodEvents() {
 func (md *procEventMetadataDecorator) handleProcessEvent(pe exec.ProcessEvent) {
 	md.log.Debug("annotating process event", "event", pe)
 
-	if podMeta, containerName := md.store.PodContainerByPIDNs(pe.File.Ns(), pe.File.Pid()); podMeta != nil {
+	podMeta, containerName := md.store.PodContainerByPIDNs(pe.File.Ns(), pe.File.Pid())
+	md.followRouteCatalog(pe, podMeta)
+	if podMeta != nil {
 		AppendKubeMetadata(md.store, pe.File, podMeta, md.clusterName, containerName)
 	} else {
 		// do not leave the service attributes map as nil
@@ -443,6 +476,7 @@ func (md *procEventMetadataDecorator) handlePodUpdateEvent(pod *informer.ObjectM
 			for _, pe := range peMap {
 				if podMeta, containerName := md.store.PodContainerByPIDNs(pe.File.Ns(), pe.File.Pid()); podMeta != nil {
 					md.log.Debug("resubmitting process event", "event", pe)
+					md.followRouteCatalog(*pe, podMeta)
 					AppendKubeMetadata(md.store, pe.File, podMeta, md.clusterName, containerName)
 					md.output.Send(*pe)
 				}
@@ -450,6 +484,28 @@ func (md *procEventMetadataDecorator) handlePodUpdateEvent(pod *informer.ObjectM
 			md.tracker.removeAll(cnt.Id)
 		}
 	}
+}
+
+// followRouteCatalog attaches a starting process to its service's route list,
+// keyed by its pod's service and env labels, and detaches an exiting one. A
+// pod without the service label is not looked up.
+func (md *procEventMetadataDecorator) followRouteCatalog(pe exec.ProcessEvent, podMeta *ikube.CachedObjMeta) {
+	if md.routeCatalog == nil || pe.File == nil {
+		return
+	}
+	if pe.Type != exec.ProcessEventCreated {
+		md.routeCatalog.Forget(pe.File.Pid())
+		return
+	}
+	if podMeta == nil || podMeta.Meta == nil {
+		return
+	}
+	labels := podMeta.Meta.GetLabels()
+	key := catalog.Key{Service: labels[md.catalogServiceLabel], Env: labels[md.catalogEnvLabel]}
+	if key.Service == "" {
+		return
+	}
+	md.routeCatalog.Follow(pe.File.Pid(), key, pe.File)
 }
 
 func (md *procEventMetadataDecorator) cleanupPodData(pod *informer.ObjectMeta) {

@@ -159,7 +159,11 @@ type Attrs struct {
 	IncomingPathTrie      *clusterurl.PathTrie
 	OutgoingPathTrie      *clusterurl.PathTrie
 	HarvestedRouteMatcher route.Matcher
-	PathTrie              *clusterurl.PathTrie
+	// CatalogRouteMatcher holds the routes the service declares in its own code,
+	// read from the route catalog (routes.catalog). It names server spans before
+	// harvested routes and the heuristic. Nil when the service has no list.
+	CatalogRouteMatcher route.Matcher
+	PathTrie            *clusterurl.PathTrie
 }
 
 // RoutePolicy contains the compiled, direction-specific route state attached

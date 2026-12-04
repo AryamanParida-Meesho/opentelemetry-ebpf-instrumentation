@@ -248,6 +248,14 @@ func (fi *FileInfo) SetHarvestedRoutes(m route.Matcher) {
 	fi.service.HarvestedRouteMatcher = m
 }
 
+// SetCatalogRoutes is called by the route catalog client whenever the
+// service's list is loaded, changed or removed (nil).
+func (fi *FileInfo) SetCatalogRoutes(m route.Matcher) {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	fi.service.CatalogRouteMatcher = m
+}
+
 func (fi *FileInfo) SetMetadata(m map[attr.Name]string) {
 	fi.mu.Lock()
 	defer fi.mu.Unlock()
