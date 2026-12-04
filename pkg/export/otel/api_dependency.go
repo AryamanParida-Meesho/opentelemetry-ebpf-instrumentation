@@ -343,7 +343,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 		arrived:    a.now(),
 		dstAPI:     span.TraceName(),
 		dstKey:     key,
-		serverAddr: request.HTTPClientServerAddr(span),
+		serverAddr: apiDepHost(request.HTTPClientServerAddr(span)),
 		server:     server,
 		parented:   span.ParentSpanID.IsValid(),
 	}
@@ -603,13 +603,13 @@ func ambiguousRecord(c apiDepCall) *apiDepRecord {
 }
 
 // entryHost is the host the request was sent to: the HTTP/2 :authority, or the
-// HTTP/1 Host header, without the port. Callers' server_address names the same
-// host, which stitches services together.
+// HTTP/1 Host header, without the port, in apiDepHost form. Callers'
+// server_address names the same host, which stitches services together.
 func entryHost(span *request.Span) string {
 	if span.RequestAuthority != "" {
-		return request.HostWithoutPort(span.RequestAuthority)
+		return apiDepHost(request.HostWithoutPort(span.RequestAuthority))
 	}
-	return request.HostWithoutPort(request.HostFromSchemeHost(span))
+	return apiDepHost(request.HostWithoutPort(request.HostFromSchemeHost(span)))
 }
 
 // recordEntry counts one entry span by API, the host it was sent to and
