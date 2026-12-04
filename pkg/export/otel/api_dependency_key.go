@@ -15,6 +15,7 @@ package otel
 import (
 	"log/slog"
 	"regexp"
+	"strings"
 	"sync"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
@@ -62,4 +63,11 @@ func apiDepKey(span *request.Span) string {
 		method = "HTTP"
 	}
 	return method + " " + shape.MatchKey(span.Path)
+}
+
+// apiDepHost is the form of a host that both ends of a request agree on, for
+// server_address and entry_host: host names are case-insensitive, and
+// "name." (fully qualified) names the same host as "name".
+func apiDepHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }

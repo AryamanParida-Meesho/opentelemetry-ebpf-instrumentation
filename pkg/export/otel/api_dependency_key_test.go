@@ -84,6 +84,43 @@ func TestAPIDep_MatchKeyOnBothEnds(t *testing.T) {
 	assert.Equal(t, calls.adds[0]["server_address"], entries.adds[0]["entry_host"])
 }
 
+// The caller's probe reads the request as the app built it; a normalizing proxy
+// then cleans the path, and the callee's probe reads the raw, still-encoded
+// request line. Key and host still agree on both ends.
+func TestAPIDep_MatchKeyAcrossANormalizingProxy(t *testing.T) {
+	caller, calls, _ := newTestTracker()
+	call := clientSpan(tid(52), "/api/1.0/orders//8237465/./items/a b", "Orders.Example.", true)
+	call.Route = "/api/*/orders/*/*/items/*"
+	caller.Span(call)
+	caller.Span(serverSpan(tid(52), "/checkout"))
+	require.Len(t, calls.adds, 1)
+
+	callee, _, _ := newTestTracker()
+	entries := callee.entries.(*fakeCounter)
+	served := serverSpan(tid(52), "/api/1.0/orders/8237465/items/a%20b")
+	served.Method = "GET"
+	served.Route = "/api/1.0/orders/{order_id}/items/{name}"
+	served.Statement = "http" + request.SchemeHostSeparator + "orders.example:80"
+	callee.Span(served)
+	require.Len(t, entries.adds, 1)
+
+	assert.Equal(t, "orders.example", calls.adds[0]["server_address"])
+	assert.Equal(t, calls.adds[0]["server_address"], entries.adds[0]["entry_host"])
+	assert.Equal(t, calls.adds[0]["dst_key"], entries.adds[0]["entry_key"])
+}
+
+func TestAPIDepHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"orders.example":  "orders.example",
+		"Orders.Example":  "orders.example",
+		"orders.example.": "orders.example",
+		"10.0.0.7":        "10.0.0.7",
+		"":                "",
+	} {
+		assert.Equal(t, want, apiDepHost(in), in)
+	}
+}
+
 // Two versions of one API share a heuristic name but keep their own keys, so
 // they stay two rows.
 func TestAPIDep_MatchKeyKeepsVersionsApart(t *testing.T) {
