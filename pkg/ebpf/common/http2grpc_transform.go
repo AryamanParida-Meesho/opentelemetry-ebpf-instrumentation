@@ -968,7 +968,12 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	cached := stream.request
 	protocol := HTTP2
 	status := response.status
-	if cached.grpc || response.grpc || h2c.protocol == GRPC {
+	// A readable request decides for itself: one HTTP/2 connection can carry
+	// gRPC calls and plain requests (a proxy multiplexes every route to a
+	// backend on one upstream connection), so a gRPC call seen earlier on the
+	// connection says nothing about this stream. The connection's protocol
+	// only fills in for an unreadable request (cached.grpc above).
+	if cached.grpc || response.grpc {
 		protocol = GRPC
 		status = http2grpcStatus(status)
 	}

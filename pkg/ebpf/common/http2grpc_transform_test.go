@@ -1478,3 +1478,36 @@ func TestPlaintextH2GRPCCallStaysGRPC(t *testing.T) {
 	assert.Equal(t, request.EventTypeGRPCClient, span.Type)
 	assert.Equal(t, pathA, span.Path)
 }
+
+// One upstream connection carries a gRPC call and then a plain GET (Envoy
+// multiplexes every route to a backend on one connection): the GET stays HTTP.
+func TestPlainGetAfterGRPCOnSameConnectionIsHTTP(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+	respEnc := &h2ConnEncoder{}
+	respEnc.enc = hpack.NewEncoder(&respEnc.buf)
+
+	grpcCall := h2Event(enc.frame(t, requestFields(pathA, "00-001f6ca4dd49f899e999ea3a7c0f1dab-9e5179d7828a4f85-01")),
+		respEnc.frame(t, []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "content-type", Value: "application/grpc"}, {Name: "grpc-status", Value: "0"}}), 830, 1)
+	grpcCall.Type = uint8(request.EventTypeHTTPClient)
+	observeH2Headers(t, parseContext, grpcCall, EventTypeKHTTP2RequestHeaders)
+	observeH2Headers(t, parseContext, grpcCall, EventTypeKHTTP2ResponseHeaders)
+	require.Equal(t, request.EventTypeGRPCClient, completeH2(t, parseContext, grpcCall).Type)
+
+	get := h2Event(enc.frame(t, []hpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":scheme", Value: "http"},
+		{Name: ":path", Value: "/edgetest/17"},
+		{Name: ":authority", Value: "authority-proxy:10000"},
+	}), respEnc.frame(t, []hpack.HeaderField{{Name: ":status", Value: "200"}}), 830, 3)
+	get.Type = uint8(request.EventTypeHTTPClient)
+	get.HpackFlags = 0 // same connection, tables in sync
+	observeH2Headers(t, parseContext, get, EventTypeKHTTP2RequestHeaders)
+	observeH2Headers(t, parseContext, get, EventTypeKHTTP2ResponseHeaders)
+	span := completeH2(t, parseContext, get)
+
+	assert.Equal(t, request.EventTypeHTTPClient, span.Type)
+	assert.Equal(t, "GET", span.Method)
+	assert.Equal(t, "/edgetest/17", span.Path)
+}
