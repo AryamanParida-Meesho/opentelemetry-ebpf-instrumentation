@@ -331,7 +331,7 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 			isResponse = true
 		case "content-type":
 			contentType = hf.Value
-			if contentType == "application/grpc" {
+			if isGRPCContentType(contentType) {
 				protocolIsGRPC(parseContext.h2c, connID)
 			}
 			ok = true
@@ -687,8 +687,7 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 				return request.Span{}, tp, true, nil
 			}
 
-			// if we don't have protocol, assume gRPC if it's not ssl. HTTP2 is almost always SSL.
-			if eventType != GRPC && (pending.response.grpc || contentType == "application/grpc" || (contentType == "" && event.Ssl == 0)) {
+			if eventType != GRPC && h2RequestIsGRPC(method, path, contentType, pending.response.grpc, event.Ssl == 0) {
 				eventType = GRPC
 				status = http2grpcStatus(status)
 			}
@@ -871,6 +870,34 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 	return nil
 }
 
+// grpcMethodPath matches a gRPC method path, /package.Service/Method
+// (the package is optional).
+var grpcMethodPath = regexp.MustCompile(`^/[A-Za-z_][\w.]*/[A-Za-z_]\w*$`)
+
+func isGRPCContentType(contentType string) bool {
+	return strings.HasPrefix(contentType, "application/grpc")
+}
+
+// h2RequestIsGRPC tells a gRPC call from a plain HTTP/2 request. A gRPC call
+// is always a POST to /package.Service/Method with content-type
+// application/grpc*, and its response carries grpc-status. Upstream OBI took
+// any plaintext request without a content-type for gRPC, but a GET never has
+// a content-type: every request a proxy such as Envoy forwards to its backends
+// over plaintext HTTP/2 came out as an unnamed "grpc" call.
+func h2RequestIsGRPC(method, path, contentType string, responseGRPC, plaintext bool) bool {
+	if responseGRPC || isGRPCContentType(contentType) {
+		return true
+	}
+	if contentType != "" {
+		return false // a non-gRPC content type
+	}
+	if method != "" && method != "POST" {
+		return false // gRPC is always POST
+	}
+	// no content type: guess only for a plaintext request shaped like a gRPC method
+	return plaintext && (path == "*" || grpcMethodPath.MatchString(path))
+}
+
 func h2SpanIsGRPC(span request.Span) bool {
 	return span.Type == request.EventTypeGRPC || span.Type == request.EventTypeGRPCClient
 }
@@ -932,7 +959,9 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 			"type", event.Type)
 		stream.request = h2RequestMeta{
 			path: "*",
-			grpc: response.grpc || h2c.protocol == GRPC || event.Ssl == 0,
+			// unreadable request: the response decides; only with no usable
+			// response either does plaintext still guess gRPC
+			grpc: response.grpc || h2c.protocol == GRPC || (event.Ssl == 0 && !response.ok),
 		}
 	}
 
