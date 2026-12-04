@@ -74,6 +74,9 @@ type RoutesConfig struct {
 	// Max allowed path segment cardinality (per service) for the heuristic matcher
 	// 0 = disabled
 	MaxPathSegmentCardinality int `yaml:"max_path_segment_cardinality" validate:"gte=0"`
+	// Catalog reads each service's own routes from a route catalog service and
+	// names its server spans with them before harvested routes and the unmatch action.
+	Catalog RouteCatalogConfig `yaml:"catalog"`
 
 	// Directional is populated only by config v2 conversion. The fields above
 	// remain the complete v1 YAML surface.
@@ -207,6 +210,9 @@ func (rn *routerNode) provideRoutes(_ context.Context) (swarm.RunFunc, error) {
 						if s.Service.CustomInRouteMatcher != nil {
 							s.Route = s.Service.CustomInRouteMatcher.Find(s.Path)
 						}
+						if s.Route == "" {
+							s.Route = catalogRoute(s)
+						}
 					}
 
 					if s.Route == "" && s.Service.HarvestedRouteMatcher != nil {
@@ -285,6 +291,9 @@ func (rn *routerNode) applyDirectionalPolicy(span *request.Span) {
 
 	if span.Route == "" {
 		span.Route = policy.Matcher.Find(span.Path)
+	}
+	if span.Route == "" {
+		span.Route = catalogRoute(span)
 	}
 	if span.Route == "" && span.IsHTTPSpan() && span.Service.HarvestedRouteMatcher != nil {
 		span.Route = span.Service.HarvestedRouteMatcher.Find(span.Path)
@@ -447,6 +456,17 @@ func chooseUnmatchPolicy(rn *routerNode) (func(rn *routerNode, span *request.Spa
 	}
 
 	return unmatchAction, nil
+}
+
+// catalogRoute names an HTTP server span with a route from the service's own
+// list (routes.catalog), or returns "" when the service has no list or the
+// path isn't in it. Client spans aren't named from the caller's list: the
+// caller's routes say nothing about the callee's paths.
+func catalogRoute(s *request.Span) string {
+	if s.Service.CatalogRouteMatcher == nil || s.IsClientSpan() || !s.IsHTTPSpan() {
+		return ""
+	}
+	return s.Service.CatalogRouteMatcher.Find(s.Path)
 }
 
 func leaveUnmatchEmpty(_ *routerNode, _ *request.Span) {}

@@ -99,6 +99,10 @@ func NewWithProtocolMetricSelection(ctx context.Context, ctxInfo *global.Context
 	), swarm.WithID("HostProcessEventDecoratorProvider"))
 
 	processEventsKubeDecorated := msg2.QueueFromConfig[exec.ProcessEvent](config, ctxInfo.Metrics, "processEventsKubeDecorated")
+	var kubeProcOpts []transform.ProcEventOption
+	if config.Routes != nil && config.Routes.Catalog.Enabled() {
+		kubeProcOpts = append(kubeProcOpts, transform.WithRouteCatalog(&config.Routes.Catalog))
+	}
 	swi.Add(transform.KubeProcessEventDecoratorProviderWithMetadataProvider(
 		&metadata.MetadataProvider{
 			K8sInformer:   ctxInfo.K8sInformer,
@@ -107,6 +111,7 @@ func NewWithProtocolMetricSelection(ctx context.Context, ctxInfo *global.Context
 		&config.Attributes.Kubernetes,
 		processEventsHostDecorated,
 		processEventsKubeDecorated,
+		kubeProcOpts...,
 	), swarm.WithID("KubeProcessEventDecoratorProvider"))
 
 	processEventsDockerDecorated := msg2.QueueFromConfig[exec.ProcessEvent](config, ctxInfo.Metrics, "processEventsDockerDecorated")
