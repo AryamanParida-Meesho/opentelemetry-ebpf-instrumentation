@@ -5,7 +5,7 @@
 // instance's egress CLIENT spans to their entry (SERVER/CONSUMER) span,
 // aggregated at the edge into a bounded counter:
 //
-//	api_dependency_total{entry_api, entry_host, dst_api, server_address, parented, join}
+//	api_dependency_total{entry_api, entry_host, dst_api, dst_key, server_address, parented, join}
 //
 // Every counter carries service.instance.id (service_instance_id after
 // remote-write) and epoch: each pod of a service, in each life of its
@@ -13,6 +13,10 @@
 // counters also carry the zone and region of the emitting instance, and
 // api_dependency_entry_total the caller's cluster, zone and workload
 // (api_dependency_place.go).
+//
+// dst_key, and entry_key on api_dependency_entry_total, are the match key of
+// a request (api_dependency_key.go): the caller and the callee give the same
+// request the same key, whatever API names they give it.
 //
 // A call is attributed to the entry span that caused it, in this order:
 //
@@ -40,9 +44,10 @@
 // Bounds (cannot regress into a leak):
 //   - traces per service instance: capped FIFO (evict oldest)
 //   - calls and entries per trace: capped (drop excess)
-//   - distinct (entry_api, entry_host, dst_api) per instance, and distinct
-//     (entry_api, entry_host) for api_dependency_entry_total: capped (excess
-//     increments api_dependency_overflow_total instead)
+//   - distinct (entry_api, entry_host, dst_api, dst_key) per instance, and
+//     distinct (entry_api, entry_key, entry_host) for
+//     api_dependency_entry_total: capped (excess increments
+//     api_dependency_overflow_total instead)
 package otel
 
 import (
@@ -66,9 +71,10 @@ const (
 	APIDependencyTotal = "api_dependency_total"
 	// APIDependencyOverflow counts drops from the cardinality/pair cap.
 	APIDependencyOverflow = "api_dependency_overflow_total"
-	// APIDependencyEntry counts every entry span by API and the host it was
-	// sent to, including APIs that call nothing: callers' (server_address,
-	// dst_api) resolve to the service that serves (entry_host, entry_api).
+	// APIDependencyEntry counts every entry span by API, match key and the
+	// host it was sent to, including APIs that call nothing: callers'
+	// (server_address, dst_key) resolve to the service that serves
+	// (entry_host, entry_key), and entry_api is the name it gives that API.
 	APIDependencyEntry = "api_dependency_entry_total"
 
 	apiDepMaxTraces          = 16384 // traces remembered per service instance
@@ -109,6 +115,8 @@ type apiDepCall struct {
 	start, end int64
 	arrived    time.Time
 	dstAPI     string
+	// dstKey is the match key of the call (api_dependency_key.go)
+	dstKey     string
 	serverAddr string
 	// server is where serverAddr runs when it is an IP, not a host name
 	server   apiDepPlace
@@ -121,16 +129,18 @@ type apiDepEntry struct {
 	spanID     trace2.SpanID
 	start, end int64
 	api        string
-	host       string
-	viaAlias   bool
+	// key is the match key of the entry (api_dependency_key.go)
+	key      string
+	host     string
+	viaAlias bool
 	// client is where the request came from
 	client apiDepPlace
 }
 
 // apiDepEntryKey is one api_dependency_entry_total label set.
 type apiDepEntryKey struct {
-	api, host string
-	client    apiDepPlace
+	api, key, host string
+	client         apiDepPlace
 }
 
 func (e *apiDepEntry) contains(c *apiDepCall) bool {
@@ -168,7 +178,7 @@ type apiDepTracker struct {
 	fifo   []trace2.TraceID // insertion order for capped eviction
 	// waiting holds the traces that have calls not yet attributed.
 	waiting map[trace2.TraceID]struct{}
-	pairs   map[[3]string]struct{}
+	pairs   map[[4]string]struct{}
 	hosts   map[apiDepEntryKey]struct{}
 
 	// cluster is the k8s cluster name, captured once from the first span's
@@ -199,7 +209,7 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		now:     time.Now,
 		traces:  map[trace2.TraceID]*apiDepTrace{},
 		waiting: map[trace2.TraceID]struct{}{},
-		pairs:   map[[3]string]struct{}{},
+		pairs:   map[[4]string]struct{}{},
 		hosts:   map[apiDepEntryKey]struct{}{},
 		placer:  placer,
 		epoch:   strconv.FormatInt(time.Now().UnixNano(), 36),
@@ -245,15 +255,21 @@ func (a *apiDepTracker) Span(span *request.Span) {
 		local = a.learnLocal(span, cluster)
 	}
 	peer := a.peerPlace(span, cluster)
+	// So does the path classification behind the match key.
+	isCall, isEntry := span.IsClientSpan(), isEntrySpan(span)
+	var key string
+	if isCall || isEntry {
+		key = apiDepKey(span)
+	}
 
 	a.mu.Lock()
 	var records []apiDepRecord
 	var entry *apiDepEntry
 	switch {
-	case span.IsClientSpan():
-		records = a.addEgressLocked(span, peer)
-	case isEntrySpan(span):
-		records, entry = a.addEntryLocked(span, peer)
+	case isCall:
+		records = a.addEgressLocked(span, peer, key)
+	case isEntry:
+		records, entry = a.addEntryLocked(span, peer, key)
 	default:
 		records = a.addLinkLocked(span)
 	}
@@ -319,13 +335,14 @@ func (a *apiDepTracker) peerPlace(span *request.Span, cluster string) apiDepPlac
 	return a.placer.place(addr, cluster)
 }
 
-func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace) []apiDepRecord {
+func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, key string) []apiDepRecord {
 	call := apiDepCall{
 		parentID:   span.ParentSpanID,
 		start:      span.RequestStart,
 		end:        span.End,
 		arrived:    a.now(),
 		dstAPI:     span.TraceName(),
+		dstKey:     key,
 		serverAddr: request.HTTPClientServerAddr(span),
 		server:     server,
 		parented:   span.ParentSpanID.IsValid(),
@@ -341,12 +358,13 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace) 
 	return nil
 }
 
-func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace) ([]apiDepRecord, *apiDepEntry) {
+func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace, key string) ([]apiDepRecord, *apiDepEntry) {
 	entry := apiDepEntry{
 		spanID: span.SpanID,
 		start:  span.RequestStart,
 		end:    span.End,
 		api:    span.TraceName(),
+		key:    key,
 		host:   entryHost(span),
 		client: client,
 	}
@@ -600,7 +618,7 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	if a.entries == nil {
 		return
 	}
-	key := apiDepEntryKey{api: e.api, host: e.host, client: e.client}
+	key := apiDepEntryKey{api: e.api, key: e.key, host: e.host, client: e.client}
 	a.mu.Lock()
 	instance := a.instance
 	_, known := a.hosts[key]
@@ -615,6 +633,7 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	a.mu.Unlock()
 	attrs := []attribute.KeyValue{
 		attribute.String("entry_api", e.api),
+		attribute.String("entry_key", e.key),
 		attribute.String("entry_host", e.host),
 	}
 	if cluster != "" {
@@ -666,7 +685,7 @@ func appendIfSet(attrs []attribute.KeyValue, key, value string) []attribute.KeyV
 // (joined through the trace id the app echoed in traceresponse), or "inferred"
 // (same trace id, no parent span). join says how the entry was chosen.
 func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDepPlace) {
-	key := [3]string{r.entry.api, r.entry.host, r.call.dstAPI}
+	key := [4]string{r.entry.api, r.entry.host, r.call.dstAPI, r.call.dstKey}
 	a.mu.Lock()
 	instance := a.instance
 	_, known := a.pairs[key]
@@ -690,6 +709,7 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDep
 		attribute.String("entry_api", r.entry.api),
 		attribute.String("entry_host", r.entry.host),
 		attribute.String("dst_api", r.call.dstAPI),
+		attribute.String("dst_key", r.call.dstKey),
 		attribute.String("server_address", r.call.serverAddr),
 		attribute.String("parented", parented),
 		attribute.String("join", r.join),
