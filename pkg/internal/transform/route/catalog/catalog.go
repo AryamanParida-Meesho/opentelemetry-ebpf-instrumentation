@@ -39,6 +39,11 @@ const (
 	DefaultMaxRoutes = 5000
 	DefaultMaxBytes  = 4 << 20
 
+	// listsPath is the catalog's route-list read. GET with app, env and
+	// format=templates answers {templates} with an ETag, 304 on a matching
+	// If-None-Match, and 404 when the app has no list.
+	listsPath = "/api/v1/route-lists"
+
 	// minWait keeps the refresh loop from spinning when lists fall due together.
 	minWait = 100 * time.Millisecond
 )
@@ -264,7 +269,7 @@ func (c *Client) fetch(ctx context.Context, key Key, etag string) result {
 	if key.Env != "" {
 		q.Set("env", key.Env)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.cfg.URL+"/v1/apps?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.cfg.URL+listsPath+"?"+q.Encode(), nil)
 	if err != nil {
 		return result{err: err}
 	}

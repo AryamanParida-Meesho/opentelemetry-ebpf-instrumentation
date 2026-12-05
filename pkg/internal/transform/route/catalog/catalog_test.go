@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/internal/transform/route"
 )
 
-// fakeCatalog serves /v1/apps like the route catalog: 200 with an ETag, 304 on
+// fakeCatalog serves the route-list read like the catalog: 200 with an ETag, 304 on
 // a matching If-None-Match, 404 for a service with no list.
 type fakeCatalog struct {
 	mu       sync.Mutex
@@ -72,7 +72,7 @@ func (f *fakeCatalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(f.status)
 		return
 	}
-	if r.URL.Path != "/v1/apps" || r.URL.Query().Get("format") != "templates" {
+	if r.URL.Path != listsPath || r.URL.Query().Get("format") != "templates" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}

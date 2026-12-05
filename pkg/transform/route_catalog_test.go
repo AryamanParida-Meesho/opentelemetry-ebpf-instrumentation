@@ -130,7 +130,8 @@ func TestDecoratorFollowsProcessesByPodLabels(t *testing.T) {
 	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		q := r.URL.Query()
-		if q.Get("app") != "storefront" || q.Get("env") != "stg" {
+		if r.URL.Path != "/api/v1/route-lists" || q.Get("format") != "templates" ||
+			q.Get("app") != "storefront" || q.Get("env") != "stg" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
