@@ -320,8 +320,9 @@ func (c *Client) fetch(ctx context.Context, key Key, etag string) result {
 }
 
 // usable keeps the templates that name something. A template made only of
-// wildcards ("/*", "/**") matches every path, so the heuristic would never name
-// the paths no other route covers; such templates are left out.
+// wildcards and parameters ("/*", "/**", "/{*path}", "/{id}", "/:id") matches
+// every path of its depth, so the heuristic would never name the paths no other
+// route covers; such templates are left out.
 func usable(templates []string) []string {
 	out := templates[:0:0]
 	for _, t := range templates {
@@ -341,11 +342,23 @@ func onlyWildcards(t string) bool {
 			continue
 		}
 		segs++
-		if strings.Trim(s, "*") != "" {
+		if !wildcardSegment(s) {
 			return false
 		}
 	}
 	return segs > 0
+}
+
+// wildcardSegment reports whether one path segment matches any value: a
+// wildcard ("*", "**", "*rest") or a parameter (":id", "{id}", "{*path}").
+func wildcardSegment(s string) bool {
+	switch {
+	case strings.HasPrefix(s, "*"), strings.HasPrefix(s, ":"):
+		return true
+	case strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}"):
+		return true
+	}
+	return false
 }
 
 // apply stores a fetch result and returns when the list is next due.

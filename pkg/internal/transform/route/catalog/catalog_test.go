@@ -344,9 +344,13 @@ func TestListsOverTheLimitsAreNotLoaded(t *testing.T) {
 func TestCatchAllTemplatesAreLeftToTheHeuristic(t *testing.T) {
 	assert.Equal(t, []string{"/api/*", "/", "/orders/{id}"},
 		usable([]string{"/*", "/**", "/api/*", "", "  ", "relative", "/", "/orders/{id}", "/*/**"}))
+	// The same catch-alls in parameter syntax; a template with a literal segment stays.
+	assert.Equal(t, []string{"/_next/{*path}", "/api/v1/cache/catalog/:id", "/{id}.json"},
+		usable([]string{"/{*path}", "/{*full_path}", "/{id}", "/:id", "/*path", "/{tenant}/{*rest}",
+			"/_next/{*path}", "/api/v1/cache/catalog/:id", "/{id}.json"}))
 
 	cat := newFakeCatalog()
-	cat.set("svc", "stg", "h1", "/*", "/health")
+	cat.set("svc", "stg", "h1", "/*", "/{*path}", "/health")
 	srv := httptest.NewServer(cat)
 	defer srv.Close()
 	c := testClient(srv.URL, newClock(), Config{})
