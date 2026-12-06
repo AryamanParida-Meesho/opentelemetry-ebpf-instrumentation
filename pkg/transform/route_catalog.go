@@ -14,15 +14,22 @@ const (
 	defaultCatalogEnvLabel     = "env"
 )
 
-// RouteCatalogConfig names HTTP server spans with the routes each service
-// declares in its own code, read from a route catalog service.
+// RouteCatalogConfig names HTTP spans with the routes each service declares in
+// its own code, read from a route catalog service.
 //
-// OBI asks the catalog for the list of every service running on this node,
-// keyed by the service and env labels of the service's pods, and keeps it
-// only while a process of that service runs here. A path in the list is named
-// with its route; any other path keeps the next naming step (harvested routes,
-// then the `unmatched` action). Lists are refreshed in the background, so a
-// new deploy's routes are picked up without restarting OBI.
+// Server spans: OBI asks the catalog for the list of every service running on
+// this node, keyed by the service and env labels of the service's pods, and
+// keeps it only while a process of that service runs here.
+//
+// Client spans: OBI asks the catalog's host table which app serves each host
+// the node's processes call (in the caller's env), and names the request with
+// that app's list. Only the hosts called from this node are held, at most
+// MaxHosts, and a host no call has gone to for a while is dropped.
+//
+// A path in the list is named with its route; any other path keeps the next
+// naming step (harvested routes, then the `unmatched` action). Lists are
+// refreshed in the background, so a new deploy's routes are picked up without
+// restarting OBI.
 type RouteCatalogConfig struct {
 	// URL is the address of the route catalog service. Empty turns the lookup off.
 	URL string `yaml:"url" env:"OTEL_EBPF_ROUTES_CATALOG_URL"`
@@ -37,6 +44,9 @@ type RouteCatalogConfig struct {
 	Timeout time.Duration `yaml:"timeout" env:"OTEL_EBPF_ROUTES_CATALOG_TIMEOUT" validate:"gte=0"`
 	// MaxRoutes bounds one service's list; a longer list isn't loaded. Default: 5000.
 	MaxRoutes int `yaml:"max_routes" env:"OTEL_EBPF_ROUTES_CATALOG_MAX_ROUTES" validate:"gte=0"`
+	// MaxHosts bounds the hosts whose app is looked up for client spans; calls to
+	// more hosts keep the next naming step. Default: 256.
+	MaxHosts int `yaml:"max_hosts" env:"OTEL_EBPF_ROUTES_CATALOG_MAX_HOSTS" validate:"gte=0"`
 }
 
 // Enabled reports whether a catalog URL is set.
@@ -61,5 +71,6 @@ func (c *RouteCatalogConfig) client() *catalog.Client {
 		Refresh:   c.Refresh,
 		Timeout:   c.Timeout,
 		MaxRoutes: c.MaxRoutes,
+		MaxHosts:  c.MaxHosts,
 	})
 }

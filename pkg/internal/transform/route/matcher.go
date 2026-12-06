@@ -11,6 +11,12 @@ type Matcher interface {
 	Find(string) string
 }
 
+// HostMatcher names a request a client sent to a host: with the route that the
+// app serving the host declares for the path, or "" when it isn't known.
+type HostMatcher interface {
+	FindHost(host, path string) string
+}
+
 // Matcher allows matching a given URL path towards a set of framework-like provided
 // patterns.
 type CompleteRouteMatcher struct {

@@ -206,13 +206,11 @@ func (rn *routerNode) provideRoutes(_ context.Context) (swarm.RunFunc, error) {
 						if s.Service.CustomOutRouteMatcher != nil {
 							s.Route = s.Service.CustomOutRouteMatcher.Find(s.Path)
 						}
-					} else {
-						if s.Service.CustomInRouteMatcher != nil {
-							s.Route = s.Service.CustomInRouteMatcher.Find(s.Path)
-						}
-						if s.Route == "" {
-							s.Route = catalogRoute(s)
-						}
+					} else if s.Service.CustomInRouteMatcher != nil {
+						s.Route = s.Service.CustomInRouteMatcher.Find(s.Path)
+					}
+					if s.Route == "" {
+						s.Route = catalogRoute(s)
 					}
 
 					if s.Route == "" && s.Service.HarvestedRouteMatcher != nil {
@@ -458,12 +456,24 @@ func chooseUnmatchPolicy(rn *routerNode) (func(rn *routerNode, span *request.Spa
 	return unmatchAction, nil
 }
 
-// catalogRoute names an HTTP server span with a route from the service's own
-// list (routes.catalog), or returns "" when the service has no list or the
-// path isn't in it. Client spans aren't named from the caller's list: the
-// caller's routes say nothing about the callee's paths.
+// catalogRoute names an HTTP span from the route catalog (routes.catalog):
+//   - a server span with a route from the service's own list;
+//   - a client span with a route from the list of the app serving the host the
+//     request went to, as the catalog's host table names it. The caller's own
+//     list says nothing about the callee's paths, so it isn't used.
+//
+// It returns "" when the list, the host's app or the path isn't known.
 func catalogRoute(s *request.Span) string {
-	if s.Service.CatalogRouteMatcher == nil || s.IsClientSpan() || !s.IsHTTPSpan() {
+	if !s.IsHTTPSpan() {
+		return ""
+	}
+	if s.IsClientSpan() {
+		if s.Service.CatalogHostMatcher == nil {
+			return ""
+		}
+		return s.Service.CatalogHostMatcher.FindHost(request.HTTPClientServerAddr(s), s.Path)
+	}
+	if s.Service.CatalogRouteMatcher == nil {
 		return ""
 	}
 	return s.Service.CatalogRouteMatcher.Find(s.Path)

@@ -93,6 +93,59 @@ func TestCatalogRoutesNameServerSpansFirstWithDirectionalPolicies(t *testing.T) 
 	}})
 }
 
+// fakeHostMatcher names requests to the hosts it knows with their app's routes.
+type fakeHostMatcher map[string]route.Matcher
+
+func (f fakeHostMatcher) FindHost(host, path string) string {
+	if m := f[host]; m != nil {
+		return m.Find(path)
+	}
+	return ""
+}
+
+// A client span is named with the routes of the app serving the host it went
+// to; anything else keeps the usual steps.
+func checkCatalogClientSpans(t *testing.T, cfg *RoutesConfig) {
+	caller := svc.Attrs{
+		// the caller's own list: it says nothing about the paths of the apps it calls
+		CatalogRouteMatcher: route.NewMatcher([]string{"/api/v1/catalog/:id"}),
+		CatalogHostMatcher: fakeHostMatcher{
+			"storefront.stg.example": route.NewMatcher([]string{"/api/v1/catalog/:id", "/health"}),
+		},
+	}
+	toHost := func(hostPort, path string) request.Span {
+		return request.Span{Type: request.EventTypeHTTPClient, Service: caller, Path: path,
+			Statement: "http" + request.SchemeHostSeparator + hostPort}
+	}
+	spans := runRouter(t, cfg, []request.Span{
+		toHost("storefront.stg.example:8080", "/api/v1/catalog/42"),
+		toHost("storefront.stg.example", "/not/listed/7"),
+		toHost("other.stg.example", "/api/v1/catalog/42"),
+		{Type: request.EventTypeHTTPClient, Service: caller, Path: "/health", RequestAuthority: "storefront.stg.example"},
+		{Type: request.EventTypeHTTPClient, Service: svc.Attrs{}, Path: "/api/v1/catalog/42",
+			Statement: "http" + request.SchemeHostSeparator + "storefront.stg.example"},
+	})
+	require.Len(t, spans, 5)
+	assert.Equal(t, "/api/v1/catalog/:id", spans[0].Route, "the route of the app serving the host")
+	assert.Equal(t, heuristicRoute(t, "/not/listed/7"), spans[1].Route, "a path not in its list keeps the heuristic")
+	assert.Equal(t, heuristicRoute(t, "/api/v1/catalog/42"), spans[2].Route,
+		"a host with no known app keeps the heuristic, whatever the caller's own list holds")
+	assert.Equal(t, "/health", spans[3].Route, "the :authority the caller dialed names the host")
+	assert.Equal(t, heuristicRoute(t, "/api/v1/catalog/42"), spans[4].Route, "no host lookup, no catalog name")
+}
+
+func TestCatalogNamesClientSpansByTheHostsApp(t *testing.T) {
+	checkCatalogClientSpans(t, &RoutesConfig{Unmatch: UnmatchHeuristic})
+}
+
+func TestCatalogNamesClientSpansByTheHostsAppWithDirectionalPolicies(t *testing.T) {
+	heuristic := services.RoutePolicy{Unmatch: services.UnmatchHeuristic}
+	checkCatalogClientSpans(t, &RoutesConfig{Directional: &services.DirectionalRoutePolicies{
+		Incoming: heuristic,
+		Outgoing: heuristic,
+	}})
+}
+
 func TestConfiguredPatternsStillComeBeforeTheCatalog(t *testing.T) {
 	spans := runRouter(t, &RoutesConfig{Unmatch: UnmatchHeuristic, Patterns: []string{"/orders/:order"}},
 		[]request.Span{{Type: request.EventTypeHTTP, Service: catalogService(), Path: "/orders/42"}})

@@ -163,7 +163,11 @@ type Attrs struct {
 	// read from the route catalog (routes.catalog). It names server spans before
 	// harvested routes and the heuristic. Nil when the service has no list.
 	CatalogRouteMatcher route.Matcher
-	PathTrie            *clusterurl.PathTrie
+	// CatalogHostMatcher names the service's client spans with the routes of the
+	// app serving the host each request went to, from the route catalog's host
+	// table. Nil when the catalog is off or the pod has no env label.
+	CatalogHostMatcher route.HostMatcher
+	PathTrie           *clusterurl.PathTrie
 }
 
 // RoutePolicy contains the compiled, direction-specific route state attached

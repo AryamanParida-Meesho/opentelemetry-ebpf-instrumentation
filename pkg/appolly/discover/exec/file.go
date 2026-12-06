@@ -256,6 +256,14 @@ func (fi *FileInfo) SetCatalogRoutes(m route.Matcher) {
 	fi.service.CatalogRouteMatcher = m
 }
 
+// SetCatalogHosts is called by the route catalog client when the process is
+// followed: the host lookup of its pod's env, or nil without one.
+func (fi *FileInfo) SetCatalogHosts(h route.HostMatcher) {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	fi.service.CatalogHostMatcher = h
+}
+
 func (fi *FileInfo) SetMetadata(m map[attr.Name]string) {
 	fi.mu.Lock()
 	defer fi.mu.Unlock()

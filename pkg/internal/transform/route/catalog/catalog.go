@@ -1,15 +1,23 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package catalog names HTTP server spans with the routes a service declares in
-// its own code, read from a route catalog service.
+// Package catalog names HTTP spans with the routes a service declares in its
+// own code, read from a route catalog service.
 //
-// Each process is followed by its pod's service and env labels. All processes
-// of one service on the node share one list and one matcher, and the list is
-// dropped when the last of them exits, so memory holds only the services
-// running on this node. Lists are refreshed in the background with
-// If-None-Match, so an unchanged list costs one 304. A service with no list, or
-// a catalog that can't be reached, leaves the span to the next naming step
+// Server spans: each process is followed by its pod's service and env labels.
+// All processes of one service on the node share one list and one matcher, and
+// the list is dropped when the last of them exits, so memory holds only the
+// services running on this node.
+//
+// Client spans: the host a request went to is looked up in the catalog's host
+// table, which names the app serving it (per path, for a host several apps
+// share), and the request is named with that app's list. Only the hosts the
+// node's processes call are held, and a host no call has gone to for a while is
+// dropped with the lists only it held.
+//
+// Lists are refreshed in the background with If-None-Match, so an unchanged list
+// costs one 304. A service with no list, a host the catalog doesn't know, or a
+// catalog that can't be reached, leaves the span to the next naming step
 // (harvested routes, then the heuristic).
 package catalog // import "go.opentelemetry.io/obi/pkg/internal/transform/route/catalog"
 
@@ -26,6 +34,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app"
@@ -76,6 +85,9 @@ type Config struct {
 	MaxRoutes int
 	// MaxBytes bounds one response body.
 	MaxBytes int64
+	// MaxHosts bounds the hosts followed for client spans. Calls to hosts past
+	// it keep the other naming steps until a followed host goes idle.
+	MaxHosts int
 }
 
 func (c Config) withDefaults() Config {
@@ -97,27 +109,37 @@ func (c Config) withDefaults() Config {
 	if c.MaxBytes <= 0 {
 		c.MaxBytes = DefaultMaxBytes
 	}
+	if c.MaxHosts <= 0 {
+		c.MaxHosts = DefaultMaxHosts
+	}
 	c.URL = strings.TrimRight(c.URL, "/")
 	return c
 }
 
 // Client follows processes by service and keeps one route list per service
-// running on this node.
+// running on this node, and per app serving a host its processes call.
 type Client struct {
 	cfg Config
 	hc  *http.Client
 	log *slog.Logger
 	now func() time.Time
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	entries map[Key]*entry
 	pids    map[app.PID]Key
+	hosts   map[hostKey]*hostEntry
 	wake    chan struct{}
+
+	hostsFailing bool
+	hostsAtLimit atomic.Bool
 }
 
 type entry struct {
 	targets map[app.PID]Target
-	// matcher is shared by every process of the service; nil when there's no list.
+	// hosts counts the followed hosts whose app this list is.
+	hosts int
+	// matcher is shared by every process of the service and every host it
+	// serves; nil when there's no list.
 	matcher route.Matcher
 	routes  int
 	etag    string
@@ -134,16 +156,26 @@ func New(cfg Config) *Client {
 		now:     time.Now,
 		entries: map[Key]*entry{},
 		pids:    map[app.PID]Key{},
+		hosts:   map[hostKey]*hostEntry{},
 		wake:    make(chan struct{}, 1),
 	}
 }
 
 // Follow attaches a process to its service's list. The process gets the list
 // at once if it's already loaded; a service seen for the first time is fetched
-// by Run right away.
+// by Run right away. A target that is also a HostTarget gets the host lookup of
+// its env, which names its client spans; a pod without an env label has none,
+// as the catalog's host table is per env.
 func (c *Client) Follow(pid app.PID, key Key, t Target) {
 	if key.Service == "" || t == nil {
 		return
+	}
+	if ht, ok := t.(HostTarget); ok {
+		if key.Env != "" {
+			ht.SetCatalogHosts(hostView{c: c, env: key.Env})
+		} else {
+			ht.SetCatalogHosts(nil)
+		}
 	}
 	c.mu.Lock()
 	if old, ok := c.pids[pid]; ok && old != key {
@@ -180,16 +212,22 @@ func (c *Client) dropLocked(pid app.PID, key Key) {
 	delete(c.pids, pid)
 	if e := c.entries[key]; e != nil {
 		delete(e.targets, pid)
-		if len(e.targets) == 0 {
-			delete(c.entries, key)
-		}
+		c.dropIfUnusedLocked(key, e)
 	}
 }
 
-// Services is the number of lists held (one per service on this node).
+// dropIfUnusedLocked drops a list no process and no host holds.
+func (c *Client) dropIfUnusedLocked(key Key, e *entry) {
+	if len(e.targets) == 0 && e.hosts <= 0 {
+		delete(c.entries, key)
+	}
+}
+
+// Services is the number of lists held: one per service on this node and per
+// app serving a host its processes call.
 func (c *Client) Services() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return len(c.entries)
 }
 
@@ -225,11 +263,16 @@ type pending struct {
 	etag string
 }
 
-// refreshDue fetches every list that is due, one at a time, and returns when
-// the next one falls due.
+// refreshDue looks up every host and fetches every list that is due, one at a
+// time, and returns when the next one falls due. Hosts go first, so a list a
+// host's answer names is fetched in the same pass.
 func (c *Client) refreshDue(ctx context.Context) time.Time {
+	hostsNext := c.refreshHosts(ctx)
 	now := c.now()
 	next := now.Add(c.cfg.Refresh)
+	if hostsNext.Before(next) {
+		next = hostsNext
+	}
 	var due []pending
 	c.mu.Lock()
 	for k, e := range c.entries {
