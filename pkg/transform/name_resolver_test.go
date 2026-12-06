@@ -618,3 +618,40 @@ func TestRDNSMissFallsThroughToDNS(t *testing.T) {
 	assert.Equal(t, "10.0.0.99", name)
 	assert.Equal(t, "default", ns)
 }
+
+// A client span to an IP that several hostnames resolve to (a shared load
+// balancer) is reported by the IP, never by one of those hostnames; an IP with
+// one hostname keeps it.
+func TestRDNSSharedIPKeepsNoName(t *testing.T) {
+	dnsCache, err := memorystore.NewInMemory(10)
+	require.NoError(t, err)
+	dnsCache.StorePair("10.0.0.1", "redis.example.internal")
+	dnsCache.StorePair("192.0.2.18", "storefront-web.stg.example.int")
+	dnsCache.StorePair("192.0.2.18", "search.stg.example.int")
+
+	nr := NameResolver{
+		dnsCache: dnsCache,
+		cache:    expirable.NewLRU[string, string](10, nil, 5*time.Hour),
+		sources:  resolverSources([]Source{SourceRDNS}),
+		logger:   nrlog(),
+	}
+	client := func(host string) request.Span {
+		return request.Span{
+			Type: request.EventTypeHTTPClient,
+			Peer: "10.1.0.7",
+			Host: host,
+			Service: svc.Attrs{UID: svc.UID{
+				Name:      "stg-gateway",
+				Namespace: "stg-gateway",
+			}},
+		}
+	}
+
+	single := client("10.0.0.1")
+	nr.resolveNames(&single)
+	assert.Equal(t, "redis.example.internal", single.HostName)
+
+	shared := client("192.0.2.18")
+	nr.resolveNames(&shared)
+	assert.Equal(t, "192.0.2.18", shared.HostName)
+}
