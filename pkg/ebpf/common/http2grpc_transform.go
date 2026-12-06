@@ -85,6 +85,8 @@ type h2ResponseMeta struct {
 type pendingH2Event struct {
 	event    BPFHTTP2Info
 	response h2ResponseMeta
+	// capture is the request header capture to decode; nil decodes event.Data
+	capture []byte
 }
 
 type h2StreamMeta struct {
@@ -626,12 +628,17 @@ func http2EventToSpan(parseContext *EBPFParseContext, pending *pendingH2Event) (
 func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Event) (request.Span, wireTraceContext, bool, error) {
 	event := &pending.event
 	var tp wireTraceContext
-	bLen := len(event.Data)
-	if event.Len < int32(bLen) {
-		bLen = int(event.Len)
+	capture := pending.capture
+	if capture == nil {
+		bLen := len(event.Data)
+		if event.Len < int32(bLen) {
+			bLen = int(event.Len)
+		}
+		capture = event.Data[:bLen]
 	}
+	bLen := len(capture)
 
-	framer := byteFramer(event.Data[:bLen])
+	framer := byteFramer(capture)
 
 	// We don't set the framer.ReadMetaHeaders function to hpack.NewDecoder because
 	// the http2.MetaHeadersFrame code wants a full grpc buffer with all the fields,
@@ -653,8 +660,8 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 			// We don't care about what's all in this request, we want to see if we can
 			// find the method and path, so we attempt to adjust the frame size and re-read.
 			if strings.Contains(err.Error(), "unexpected EOF") && bLen > frameHeaderLen {
-				truncated := truncateCapturedFrame(event.Data[:bLen])
-				if len(truncated) == bLen && !bytes.Equal(truncated, event.Data[:bLen]) {
+				truncated := truncateCapturedFrame(capture)
+				if len(truncated) == bLen && !bytes.Equal(truncated, capture) {
 					framer = byteFramer(truncated)
 
 					f, err = framer.ReadFrame()
@@ -772,7 +779,12 @@ func getOrInitH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
 	return stream
 }
 
-func h2HeaderCapture(event *BPFHTTP2Info) []byte {
+// h2HeaderCapture is the header block a header event holds: the block the
+// kernel appended to the event when it has one, else the inline capture.
+func h2HeaderCapture(event *BPFHTTP2Info, block []byte) []byte {
+	if len(block) > 0 {
+		return block
+	}
 	var buf []byte
 	switch event.Flags {
 	case EventTypeKHTTP2RequestHeaders:
@@ -786,7 +798,10 @@ func h2HeaderCapture(event *BPFHTTP2Info) []byte {
 	return buf
 }
 
-func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) error {
+// readHTTP2HeaderEvent decodes the header block of a header event in capture
+// order. block is the whole block when the kernel appended it to the event,
+// nil when the inline capture holds the block.
+func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, block []byte) error {
 	if event.Len < 0 {
 		return errors.New("invalid HTTP/2 record length")
 	}
@@ -804,9 +819,11 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 	markH2DecodersUnreliable(h2c, event)
 	// The fields before the cut of a truncated block still decode in order, but
 	// the insertions after it are unseen, so tracking restarts after the block.
-	truncated := !capturedHeaderBlockComplete(h2HeaderCapture(event))
+	capture := h2HeaderCapture(event, block)
+	truncated := !capturedHeaderBlockComplete(capture)
 	if truncated {
-		slog.Debug("h2 hpack reset", "reason", "truncated block", "flags", event.Flags, "conn", connID, "len", event.Len)
+		slog.Debug("h2 hpack reset", "reason", "truncated block", "flags", event.Flags, "conn", connID,
+			"len", event.Len, "captured", len(capture))
 	}
 	var stream *h2StreamMeta
 	if _, done := h2c.completed[event.StreamId]; done {
@@ -818,20 +835,18 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 	}
 
 	flags := event.Flags
-	responseBuf := event.RetData[:]
-	if flags == EventTypeKHTTP2RequestHeaders && h2RequestCaptureIsResponse(h2c, event) {
+	if flags == EventTypeKHTTP2RequestHeaders && h2RequestCaptureIsResponse(h2c, event, capture) {
 		// The kernel took a response block for a request (it lost the stream, e.g.
 		// at trailers). Decoding it with the request table would insert response
 		// fields there and shift every later index: route it to the response side.
 		slog.Debug("h2 response block labelled request", "conn", connID, "stream", event.StreamId)
 		flags = EventTypeKHTTP2ResponseHeaders
-		responseBuf = h2HeaderCapture(event)
 	}
 
 	switch flags {
 	case EventTypeKHTTP2RequestHeaders:
 		stream.requestSeen = true
-		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: *event})
+		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: *event, capture: capture})
 		if truncated {
 			h2c.hdec.MarkUnreliable()
 		}
@@ -853,7 +868,7 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info) e
 		}
 	case EventTypeKHTTP2ResponseHeaders:
 		stream.responseSeen = true
-		response := readResponseMetaBuf(parseContext, connID, h2ResponseCapture(event, responseBuf), 0)
+		response := readResponseMetaBuf(parseContext, connID, capture, 0)
 		if truncated {
 			h2c.hdecRet.MarkUnreliable()
 		}
@@ -1004,7 +1019,18 @@ func ReadHTTP2HeaderEvent(parseContext *EBPFParseContext, record *ringbuf.Record
 	if !filter.ValidPID(app.PID(event.Pid.UserPid), event.Pid.Ns, PIDTypeKProbes) {
 		return nil
 	}
-	return readHTTP2HeaderEvent(parseContext, event)
+	return readHTTP2HeaderEvent(parseContext, event, h2AppendedHeaderBlock(record.RawSample))
+}
+
+// h2AppendedHeaderBlock is the header block the kernel appends to a header
+// event record whose block does not fit the inline capture: the record bytes
+// past the fixed event, nil when there are none. It aliases the record, so it
+// is only valid while the record is being read.
+func h2AppendedHeaderBlock(raw []byte) []byte {
+	if fixed := int(unsafe.Sizeof(BPFHTTP2Info{})); len(raw) > fixed {
+		return raw[fixed:]
+	}
+	return nil
 }
 
 func ReadHTTP2InfoIntoSpan(parseContext *EBPFParseContext, record *ringbuf.Record, filter ServiceFilter) (request.Span, bool, error) {
@@ -1218,14 +1244,6 @@ func isHTTP2(data *largebuf.LargeBuffer, eventLen int) bool {
 	return false
 }
 
-// h2ResponseCapture bounds a response header capture by the event length.
-func h2ResponseCapture(event *BPFHTTP2Info, buf []byte) []byte {
-	if event.Len >= 0 && event.Len < int32(len(buf)) {
-		return buf[:event.Len]
-	}
-	return buf
-}
-
 type h2Opening int
 
 const (
@@ -1270,8 +1288,8 @@ func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
 // Trailers open with a regular header on either side; they are the response's
 // when the kernel gave them the other side's event type, as it does when it
 // lost the stream before its trailers arrived.
-func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info) bool {
-	switch h2CaptureOpening(h2c.hdec, h2HeaderCapture(event)) {
+func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info, capture []byte) bool {
+	switch h2CaptureOpening(h2c.hdec, capture) {
 	case h2OpensRequest:
 		h2c.reqType, h2c.reqTypeKnown = event.Type, true
 		return false

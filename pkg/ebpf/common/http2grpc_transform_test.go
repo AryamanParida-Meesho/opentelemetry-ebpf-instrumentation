@@ -990,7 +990,7 @@ func observeH2Headers(t *testing.T, parseContext *EBPFParseContext, event BPFHTT
 	if wireLen := headerBlockWireLen(buf); wireLen > 0 {
 		event.Len = int32(wireLen)
 	}
-	require.NoError(t, readHTTP2HeaderEvent(parseContext, &event))
+	require.NoError(t, readHTTP2HeaderEvent(parseContext, &event, nil))
 }
 
 func headerBlockWireLen(buf []byte) int {
@@ -1112,7 +1112,7 @@ func TestCoalescedDataDoesNotPoisonHeaderState(t *testing.T) {
 	coalesced := append(append([]byte(nil), firstFrame...), dataFrame...)
 	first := h2Event(coalesced, nil, 810, 1)
 	first.Flags = EventTypeKHTTP2RequestHeaders
-	require.NoError(t, readHTTP2HeaderEvent(parseContext, &first))
+	require.NoError(t, readHTTP2HeaderEvent(parseContext, &first, nil))
 	require.Equal(t, pathA, completeH2(t, parseContext, first).Path)
 
 	second := h2Event(enc.frame(t, requestFields(pathA, "00-06f46c3e09e28ec908c07d784c0bd10c-de2edfcb452449bf-01")), nil, 810, 3)
