@@ -73,6 +73,30 @@ func TestH2ClientSpanTakesAppTraceparentAfterMidConnectionAttach(t *testing.T) {
 	t.Logf("method resolved from call %d after attach", resolvedAt)
 }
 
+// An HTTP/2 request's span carries its user-agent, as an HTTP/1.1 one does;
+// a request without one leaves it empty.
+func TestH2SpanCarriesTheRequestsUserAgent(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(1))), nil, 80, 1, request.EventTypeHTTPClient, true)
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, ev)
+	assert.Equal(t, "grpc-java-netty/1.60.1 (linux/amd64; openjdk 17.0.9)", span.UserAgent)
+
+	var noUA []hpack.HeaderField
+	for _, f := range requestFields(pathA, w3c(2)) {
+		if f.Name != "user-agent" {
+			noUA = append(noUA, f)
+		}
+	}
+	ev = kernelEvent(enc.frame(t, noUA), nil, 80, 3, request.EventTypeHTTPClient, true)
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span = completeH2(t, parseContext, ev)
+	assert.Empty(t, span.UserAgent)
+}
+
 // A client span the kernel tied to a request of the same trace keeps that
 // request as its parent.
 func TestH2ClientSpanKeepsInProcessParentOfSameTrace(t *testing.T) {

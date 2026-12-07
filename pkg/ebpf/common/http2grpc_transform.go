@@ -105,6 +105,7 @@ type h2RequestMeta struct {
 	hostPort  int
 	grpc      bool
 	authority string
+	userAgent string
 	tp        wireTraceContext
 }
 
@@ -292,13 +293,13 @@ func hpackOpensResponse(frag []byte) bool {
 }
 
 func readMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (string, string, string, string, bool, bool) {
-	method, path, contentType, authority, ok, isResponse, _ := readMetaFrameWithTP(parseContext, connID, fr, hf)
+	method, path, contentType, authority, ok, isResponse, _, _ := readMetaFrameWithTP(parseContext, connID, fr, hf)
 	return method, path, contentType, authority, ok, isResponse
 }
 
 // readMetaFrameWithTP is readMetaFrame that also returns the traceparent the app
-// put on the wire, if the request carried one.
-func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (string, string, string, string, bool, bool, wireTraceContext) {
+// put on the wire, if the request carried one, and its user-agent.
+func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (string, string, string, string, bool, bool, wireTraceContext, string) {
 	h2c := getOrInitH2Conn(parseContext.h2c, connID)
 
 	ok := false
@@ -307,10 +308,11 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 	path := ""
 	contentType := ""
 	authority := ""
+	userAgent := ""
 	var tp wireTraceContext
 
 	if h2c == nil {
-		return method, path, contentType, authority, ok, isResponse, tp
+		return method, path, contentType, authority, ok, isResponse, tp, userAgent
 	}
 
 	h2c.hdec.SetEmitFunc(func(hf bhpack.HeaderField) {
@@ -337,6 +339,8 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 				protocolIsGRPC(parseContext.h2c, connID)
 			}
 			ok = true
+		case "user-agent":
+			userAgent = hf.Value
 		}
 	})
 	// Lose reference to MetaHeadersFrame:
@@ -348,12 +352,12 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 	// HPACK state is per direction. Decoding a response block with the request decoder
 	// desyncs its dynamic table against the peer's, so every later index resolves wrong.
 	if hpackOpensResponse(frag) {
-		return method, path, contentType, authority, ok, true, tp
+		return method, path, contentType, authority, ok, true, tp, userAgent
 	}
 
 	for {
 		if _, err := h2c.hdec.Write(frag); err != nil {
-			return method, path, contentType, authority, ok, isResponse, tp
+			return method, path, contentType, authority, ok, isResponse, tp, userAgent
 		}
 		if hf.HeadersEnded() {
 			break
@@ -369,7 +373,7 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 		frag = cf.HeaderBlockFragment()
 	}
 
-	return method, path, contentType, authority, ok, isResponse, tp
+	return method, path, contentType, authority, ok, isResponse, tp, userAgent
 }
 
 func http2grpcStatus(status int) int {
@@ -676,7 +680,7 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 		}
 
 		if ff, ok := f.(*http2.HeadersFrame); ok {
-			method, path, contentType, authority, ok, isResponse, wireTP := readMetaFrameWithTP(parseContext, connID, framer, ff)
+			method, path, contentType, authority, ok, isResponse, wireTP, userAgent := readMetaFrameWithTP(parseContext, connID, framer, ff)
 			if isResponse {
 				return request.Span{}, tp, true, nil // response HEADERS misread as a request start
 			}
@@ -710,7 +714,12 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 				host, hostPort = splitAuthority(authority)
 			}
 
-			return http2InfoToSpan(event, method, path, fullPath, peer, host, hostPort, status, eventType, authority), tp, false, nil
+			span := http2InfoToSpan(event, method, path, fullPath, peer, host, hostPort, status, eventType, authority)
+			if span.UserAgent == "" {
+				// as an HTTP/1.1 request's span carries it
+				span.UserAgent = userAgent
+			}
+			return span, tp, false, nil
 		}
 	}
 
@@ -862,6 +871,7 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 				hostPort:  span.HostPort,
 				grpc:      h2SpanIsGRPC(span),
 				authority: span.RequestAuthority,
+				userAgent: span.UserAgent,
 				tp:        tp,
 			}
 			stream.requestOK = true
@@ -1007,6 +1017,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	span := http2InfoToSpan(
 		event, cached.method, cached.path, cached.fullPath, peer, host, hostPort, status, protocol, cached.authority,
 	)
+	span.UserAgent = cached.userAgent
 	applyH2WireContext(&span, cached.tp, response.alias)
 	return span, false, nil
 }

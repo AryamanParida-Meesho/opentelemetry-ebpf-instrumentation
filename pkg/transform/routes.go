@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
 	"go.opentelemetry.io/obi/pkg/appolly/app/svc"
@@ -471,12 +472,29 @@ func catalogRoute(s *request.Span) string {
 		if s.Service.CatalogHostMatcher == nil {
 			return ""
 		}
-		return s.Service.CatalogHostMatcher.FindHost(request.HTTPClientServerAddr(s), s.Method, s.Path)
+		return s.Service.CatalogHostMatcher.FindHost(request.HTTPClientServerAddr(s), s.Method, s.Path, spanHeader(s))
 	}
 	if s.Service.CatalogRouteMatcher == nil {
 		return ""
 	}
 	return s.Service.CatalogRouteMatcher.Find(s.Path)
+}
+
+// spanHeader looks up the request headers a span carries: user-agent from the
+// span's UserAgent, else any header the span kept (RequestHeaders), matched by
+// name case-insensitively, its values joined with ",".
+func spanHeader(s *request.Span) route.HeaderFunc {
+	return func(name string) (string, bool) {
+		if s.UserAgent != "" && strings.EqualFold(name, "user-agent") {
+			return s.UserAgent, true
+		}
+		for k, vs := range s.RequestHeaders {
+			if strings.EqualFold(k, name) {
+				return strings.Join(vs, ","), true
+			}
+		}
+		return "", false
+	}
 }
 
 func leaveUnmatchEmpty(_ *routerNode, _ *request.Span) {}

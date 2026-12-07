@@ -96,11 +96,49 @@ func TestCatalogRoutesNameServerSpansFirstWithDirectionalPolicies(t *testing.T) 
 // fakeHostMatcher names requests to the hosts it knows with their app's routes.
 type fakeHostMatcher map[string]route.Matcher
 
-func (f fakeHostMatcher) FindHost(host, _, path string) string {
+func (f fakeHostMatcher) FindHost(host, _, path string, _ route.HeaderFunc) string {
 	if m := f[host]; m != nil {
 		return m.Find(path)
 	}
 	return ""
+}
+
+// recordingHostMatcher keeps what the last lookup was asked.
+type recordingHostMatcher struct {
+	method, path string
+	header       route.HeaderFunc
+}
+
+func (r *recordingHostMatcher) FindHost(_, method, path string, header route.HeaderFunc) string {
+	r.method, r.path, r.header = method, path, header
+	return ""
+}
+
+func TestClientSpanLookupCarriesTheRequestsMethodAndHeaders(t *testing.T) {
+	rec := &recordingHostMatcher{}
+	s := &request.Span{Type: request.EventTypeHTTPClient, Method: "PUT", Path: "/a",
+		Statement:      "http" + request.SchemeHostSeparator + "gw.example.com",
+		Service:        svc.Attrs{CatalogHostMatcher: rec},
+		UserAgent:      "example-client/1.0",
+		RequestHeaders: map[string][]string{"X-Tags": {"a", "b"}, "User-Agent": {"from-headers"}}}
+	catalogRoute(s)
+	assert.Equal(t, "PUT", rec.method)
+	assert.Equal(t, "/a", rec.path)
+	require.NotNil(t, rec.header)
+
+	ua, ok := rec.header("user-agent")
+	assert.True(t, ok)
+	assert.Equal(t, "example-client/1.0", ua, "user-agent comes from the span's UserAgent first")
+	tags, ok := rec.header("x-tags")
+	assert.True(t, ok)
+	assert.Equal(t, "a,b", tags, "a kept header, by name case-insensitively, values joined with ','")
+	_, ok = rec.header("x-missing")
+	assert.False(t, ok)
+
+	s.UserAgent = ""
+	ua, ok = rec.header("user-agent")
+	assert.True(t, ok)
+	assert.Equal(t, "from-headers", ua, "without a UserAgent, the kept user-agent header")
 }
 
 // A client span is named with the routes of the app serving the host it went

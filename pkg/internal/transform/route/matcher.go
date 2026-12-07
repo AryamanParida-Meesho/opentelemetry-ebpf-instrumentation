@@ -13,10 +13,16 @@ type Matcher interface {
 
 // HostMatcher names a request a client sent to a host: with the route that the
 // app serving the host declares for the path, or "" when it isn't known. The
-// request's method picks the host's path rules that apply to one method only.
+// request's method and headers pick the host's path rules that apply to some
+// requests only.
 type HostMatcher interface {
-	FindHost(host, method, path string) string
+	FindHost(host, method, path string, header HeaderFunc) string
 }
+
+// HeaderFunc returns a request header's value by its lower-case name, several
+// values joined with ","; false when the request doesn't carry the header, or
+// it wasn't seen.
+type HeaderFunc func(name string) (string, bool)
 
 // Matcher allows matching a given URL path towards a set of framework-like provided
 // patterns.

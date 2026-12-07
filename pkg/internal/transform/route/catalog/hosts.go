@@ -25,9 +25,11 @@ import (
 const (
 	// hostsPath is the catalog's host read. GET with env and host answers the app
 	// that serves the host ({owner}) or, for a host several apps share behind one
-	// gateway, path rules ({rules: [{match, path, owner, method}]}, with owner for
-	// the paths no rule matches; a rule with a method applies to requests with
-	// that method only); 404 when no source names the host.
+	// gateway, path rules ({rules: [{match, path, owner, method, headers}]}, with
+	// owner for the paths no rule matches; a rule with a method applies to
+	// requests with that method only, and a rule with header conditions
+	// ([{name, op, value}]) to requests that meet all of them); 404 when no
+	// source names the host.
 	hostsPath = "/api/v1/route-hosts"
 
 	DefaultMaxHosts = 256
@@ -66,8 +68,124 @@ type hostRule struct {
 	owner string
 	// method, when set, limits the rule to requests with that HTTP method.
 	method string
+	// headers limit the rule to requests that meet every one of them.
+	headers []headerCond
+	// canon is headers in one canonical form, to order rules that differ only
+	// in their conditions.
+	canon string
 	// re is a regex rule's pattern, anchored to match the whole path.
 	re *regexp.Regexp
+}
+
+// Header condition operators, as a gateway configured by Contour applies
+// them (treatMissingAsEmpty off).
+const (
+	opExact       = "exact"
+	opNotExact    = "notexact"
+	opContains    = "contains"
+	opNotContains = "notcontains"
+	opRegex       = "regex"
+	opPresent     = "present"
+	opNotPresent  = "notpresent"
+)
+
+// headerCond is one header condition of a rule.
+type headerCond struct {
+	name  string // lower case
+	op    string
+	value string
+	// re is a regex condition's pattern, anchored to match the whole value.
+	re *regexp.Regexp
+}
+
+// holds reports whether the request's headers meet c. A header the request
+// doesn't carry, or that wasn't seen, meets only notpresent. A header's values
+// are compared joined with ",", case-sensitively.
+func (c *headerCond) holds(header route.HeaderFunc) bool {
+	v, ok := "", false
+	if header != nil {
+		v, ok = header(c.name)
+	}
+	if !ok {
+		return c.op == opNotPresent
+	}
+	switch c.op {
+	case opExact:
+		return v == c.value
+	case opNotExact:
+		return v != c.value
+	case opContains:
+		return strings.Contains(v, c.value)
+	case opNotContains:
+		return !strings.Contains(v, c.value)
+	case opRegex:
+		return c.re != nil && c.re.MatchString(v)
+	case opPresent:
+		return true
+	}
+	return false
+}
+
+// headerCondJSON is a header condition as the catalog sends it.
+type headerCondJSON struct {
+	Name  string  `json:"name"`
+	Op    string  `json:"op"`
+	Value *string `json:"value"`
+}
+
+var headerName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// parseHeaderConds reads a rule's header conditions; false when one of them
+// isn't valid: a name that isn't a lower-case header name, an unknown op, a
+// value on present or notpresent, a missing or empty value on any other op,
+// or a regex that doesn't compile.
+func parseHeaderConds(in []headerCondJSON) ([]headerCond, bool) {
+	if len(in) == 0 {
+		return nil, true
+	}
+	out := make([]headerCond, 0, len(in))
+	for _, h := range in {
+		c := headerCond{name: h.Name, op: h.Op}
+		if !headerName.MatchString(c.name) {
+			return nil, false
+		}
+		switch c.op {
+		case opPresent, opNotPresent:
+			if h.Value != nil {
+				return nil, false
+			}
+		case opExact, opNotExact, opContains, opNotContains, opRegex:
+			if h.Value == nil || *h.Value == "" {
+				return nil, false
+			}
+			c.value = *h.Value
+			if c.op == opRegex {
+				re, err := regexp.Compile("^(?:" + c.value + ")$")
+				if err != nil {
+					return nil, false
+				}
+				c.re = re
+			}
+		default:
+			return nil, false
+		}
+		out = append(out, c)
+	}
+	return out, true
+}
+
+// canonHeaders is conds in one form whatever order they came in: each as
+// name|op|value, sorted, joined with ";".
+func canonHeaders(conds []headerCond) string {
+	if len(conds) == 0 {
+		return ""
+	}
+	parts := make([]string, len(conds))
+	for i, c := range conds {
+		parts[i] = c.name + "|" + c.op + "|" + c.value
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, ";")
 }
 
 // hostEntry is the catalog's answer for one host a process on this node calls.
@@ -82,41 +200,52 @@ type hostEntry struct {
 	used atomic.Int64
 }
 
-// ownerFor names the app serving a request with method and path on the host,
-// as the gateway in front of it routes the request: h.rules are in the
-// gateway's order (see sortRules), and the first rule whose path matches, and
-// whose method if it names one is the request's, names the app. A request no
-// rule takes goes to the host's owner. An unknown method ("") matches only the
-// rules that name no method.
-func (h *hostEntry) ownerFor(method, path string) string {
+// ownerFor names the app serving a request with method, path and headers on
+// the host, as the gateway in front of it routes the request: h.rules are in
+// the gateway's order (see sortRules), and the first rule whose path matches,
+// whose method if it names one is the request's, and whose header conditions
+// all hold names the app. A request no rule takes goes to the host's owner. An
+// unknown method ("") matches only the rules that name no method.
+func (h *hostEntry) ownerFor(method, path string, header route.HeaderFunc) string {
 	for i := range h.rules {
 		r := &h.rules[i]
 		if r.method != "" && r.method != method {
 			continue
 		}
-		switch r.match {
-		case matchExact:
-			if r.path == path {
-				return r.owner
-			}
-		case matchRegex:
-			if r.re != nil && r.re.MatchString(path) {
-				return r.owner
-			}
-		case matchPrefix:
-			if strings.HasPrefix(path, r.path) {
-				return r.owner
-			}
+		if r.pathMatches(path) && r.headersHold(header) {
+			return r.owner
 		}
 	}
 	return h.owner
 }
 
+func (r *hostRule) pathMatches(path string) bool {
+	switch r.match {
+	case matchExact:
+		return r.path == path
+	case matchRegex:
+		return r.re != nil && r.re.MatchString(path)
+	case matchPrefix:
+		return strings.HasPrefix(path, r.path)
+	}
+	return false
+}
+
+func (r *hostRule) headersHold(header route.HeaderFunc) bool {
+	for i := range r.headers {
+		if !r.headers[i].holds(header) {
+			return false
+		}
+	}
+	return true
+}
+
 // sortRules puts rules in the order an Envoy gateway configured by Contour
 // tries its routes, the first match winning: exact rules, then regex rules
 // with the longest pattern first, then prefix rules with the longest prefix
-// first. Rules of one kind and length go in descending path order, and for one
-// match and path a rule limited to a method comes before the one that isn't.
+// first. Rules of one kind and length go in descending path order. For one
+// match and path, a rule limited to a method comes first, then the rule with
+// more header conditions, then by canonical conditions ascending.
 func sortRules(rules []hostRule) {
 	slices.SortStableFunc(rules, func(a, b hostRule) int {
 		if ka, kb := matchRank(a.match), matchRank(b.match); ka != kb {
@@ -133,6 +262,12 @@ func sortRules(rules []hostRule) {
 			return -1
 		case a.method == "" && b.method != "":
 			return 1
+		}
+		if len(a.headers) != len(b.headers) {
+			return len(b.headers) - len(a.headers)
+		}
+		if c := strings.Compare(a.canon, b.canon); c != 0 {
+			return c
 		}
 		return strings.Compare(a.method, b.method)
 	})
@@ -171,10 +306,10 @@ type hostView struct {
 
 // FindHost names a request to host with the route the app serving the host
 // declares for path; "" while the host is being looked up, and when the host,
-// its app's list or the path isn't known. method picks the host's rules that
-// apply to one method only.
-func (v hostView) FindHost(host, method, path string) string {
-	return v.c.hostRoute(v.env, host, method, path)
+// its app's list or the path isn't known. method and header pick the host's
+// rules that apply to some requests only; header may be nil.
+func (v hostView) FindHost(host, method, path string, header route.HeaderFunc) string {
+	return v.c.hostRoute(v.env, host, method, path, header)
 }
 
 // lookupHost returns the form of host the catalog is asked about, or "" for a
@@ -192,7 +327,7 @@ func (c *Client) hostIdle() time.Duration    { return c.cfg.Refresh * hostIdleFa
 
 // hostRoute names one client request. A host seen for the first time is looked
 // up by Run in the background, so its first calls keep the other naming steps.
-func (c *Client) hostRoute(env, host, method, path string) string {
+func (c *Client) hostRoute(env, host, method, path string, header route.HeaderFunc) string {
 	if host = lookupHost(host); host == "" || env == "" {
 		return ""
 	}
@@ -203,7 +338,7 @@ func (c *Client) hostRoute(env, host, method, path string) string {
 	if h := c.hosts[k]; h != nil {
 		h.used.Store(now)
 		name := ""
-		if owner := h.ownerFor(method, path); owner != "" {
+		if owner := h.ownerFor(method, path, header); owner != "" {
 			if e := c.entries[Key{Service: owner, Env: env}]; e != nil && e.matcher != nil {
 				name = e.matcher.Find(path)
 			}
@@ -320,10 +455,11 @@ func (c *Client) fetchHost(ctx context.Context, k hostKey) hostResult {
 	var ans struct {
 		Owner string `json:"owner"`
 		Rules []struct {
-			Match  string `json:"match"`
-			Path   string `json:"path"`
-			Owner  string `json:"owner"`
-			Method string `json:"method"`
+			Match   string           `json:"match"`
+			Path    string           `json:"path"`
+			Owner   string           `json:"owner"`
+			Method  string           `json:"method"`
+			Headers []headerCondJSON `json:"headers"`
 		} `json:"rules"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&ans); err != nil {
@@ -338,6 +474,11 @@ func (c *Client) fetchHost(ctx context.Context, k hostKey) hostResult {
 		if hr.owner == "" || (hr.method != "" && !validMethod(hr.method)) {
 			continue
 		}
+		headers, ok := parseHeaderConds(ar.Headers)
+		if !ok {
+			continue
+		}
+		hr.headers, hr.canon = headers, canonHeaders(headers)
 		switch hr.match {
 		case matchExact, matchPrefix:
 		case matchRegex:
