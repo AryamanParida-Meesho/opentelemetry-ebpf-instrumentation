@@ -471,7 +471,7 @@ func catalogRoute(s *request.Span) string {
 		if s.Service.CatalogHostMatcher == nil {
 			return ""
 		}
-		return s.Service.CatalogHostMatcher.FindHost(request.HTTPClientServerAddr(s), s.Path)
+		return s.Service.CatalogHostMatcher.FindHost(request.HTTPClientServerAddr(s), s.Method, s.Path)
 	}
 	if s.Service.CatalogRouteMatcher == nil {
 		return ""

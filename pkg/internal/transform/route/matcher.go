@@ -12,9 +12,10 @@ type Matcher interface {
 }
 
 // HostMatcher names a request a client sent to a host: with the route that the
-// app serving the host declares for the path, or "" when it isn't known.
+// app serving the host declares for the path, or "" when it isn't known. The
+// request's method picks the host's path rules that apply to one method only.
 type HostMatcher interface {
-	FindHost(host, path string) string
+	FindHost(host, method, path string) string
 }
 
 // Matcher allows matching a given URL path towards a set of framework-like provided

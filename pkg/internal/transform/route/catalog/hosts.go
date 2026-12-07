@@ -25,8 +25,9 @@ import (
 const (
 	// hostsPath is the catalog's host read. GET with env and host answers the app
 	// that serves the host ({owner}) or, for a host several apps share behind one
-	// gateway, path rules ({rules: [{match, path, owner}]}, with owner for the
-	// paths no rule matches); 404 when no source names the host.
+	// gateway, path rules ({rules: [{match, path, owner, method}]}, with owner for
+	// the paths no rule matches; a rule with a method applies to requests with
+	// that method only); 404 when no source names the host.
 	hostsPath = "/api/v1/route-hosts"
 
 	DefaultMaxHosts = 256
@@ -63,7 +64,10 @@ type hostRule struct {
 	match string
 	path  string
 	owner string
-	re    *regexp.Regexp
+	// method, when set, limits the rule to requests with that HTTP method.
+	method string
+	// re is a regex rule's pattern, anchored to match the whole path.
+	re *regexp.Regexp
 }
 
 // hostEntry is the catalog's answer for one host a process on this node calls.
@@ -78,33 +82,85 @@ type hostEntry struct {
 	used atomic.Int64
 }
 
-// ownerFor names the app serving path on the host as the catalog does: the
-// owner of the exact rule for path, else of the longest prefix rule, else of
-// the first regex rule that matches, else the host's owner.
-func (h *hostEntry) ownerFor(path string) string {
-	best, bestLen := "", -1
+// ownerFor names the app serving a request with method and path on the host,
+// as the gateway in front of it routes the request: h.rules are in the
+// gateway's order (see sortRules), and the first rule whose path matches, and
+// whose method if it names one is the request's, names the app. A request no
+// rule takes goes to the host's owner. An unknown method ("") matches only the
+// rules that name no method.
+func (h *hostEntry) ownerFor(method, path string) string {
 	for i := range h.rules {
 		r := &h.rules[i]
+		if r.method != "" && r.method != method {
+			continue
+		}
 		switch r.match {
 		case matchExact:
 			if r.path == path {
 				return r.owner
 			}
+		case matchRegex:
+			if r.re != nil && r.re.MatchString(path) {
+				return r.owner
+			}
 		case matchPrefix:
-			if strings.HasPrefix(path, r.path) && len(r.path) > bestLen {
-				best, bestLen = r.owner, len(r.path)
+			if strings.HasPrefix(path, r.path) {
+				return r.owner
 			}
 		}
 	}
-	if bestLen >= 0 {
-		return best
+	return h.owner
+}
+
+// sortRules puts rules in the order an Envoy gateway configured by Contour
+// tries its routes, the first match winning: exact rules, then regex rules
+// with the longest pattern first, then prefix rules with the longest prefix
+// first. Rules of one kind and length go in descending path order, and for one
+// match and path a rule limited to a method comes before the one that isn't.
+func sortRules(rules []hostRule) {
+	slices.SortStableFunc(rules, func(a, b hostRule) int {
+		if ka, kb := matchRank(a.match), matchRank(b.match); ka != kb {
+			return ka - kb
+		}
+		if a.match != matchExact && len(a.path) != len(b.path) {
+			return len(b.path) - len(a.path)
+		}
+		if c := strings.Compare(b.path, a.path); c != 0 {
+			return c
+		}
+		switch {
+		case a.method != "" && b.method == "":
+			return -1
+		case a.method == "" && b.method != "":
+			return 1
+		}
+		return strings.Compare(a.method, b.method)
+	})
+}
+
+func matchRank(match string) int {
+	switch match {
+	case matchExact:
+		return 0
+	case matchRegex:
+		return 1
+	default:
+		return 2
 	}
-	for i := range h.rules {
-		if r := &h.rules[i]; r.re != nil && r.re.MatchString(path) {
-			return r.owner
+}
+
+// validMethod reports whether m is an HTTP method as a rule names it:
+// upper-case letters only.
+func validMethod(m string) bool {
+	if m == "" {
+		return false
+	}
+	for i := 0; i < len(m); i++ {
+		if m[i] < 'A' || m[i] > 'Z' {
+			return false
 		}
 	}
-	return h.owner
+	return true
 }
 
 // hostView is the host lookup given to the processes of one env.
@@ -115,9 +171,10 @@ type hostView struct {
 
 // FindHost names a request to host with the route the app serving the host
 // declares for path; "" while the host is being looked up, and when the host,
-// its app's list or the path isn't known.
-func (v hostView) FindHost(host, path string) string {
-	return v.c.hostRoute(v.env, host, path)
+// its app's list or the path isn't known. method picks the host's rules that
+// apply to one method only.
+func (v hostView) FindHost(host, method, path string) string {
+	return v.c.hostRoute(v.env, host, method, path)
 }
 
 // lookupHost returns the form of host the catalog is asked about, or "" for a
@@ -135,7 +192,7 @@ func (c *Client) hostIdle() time.Duration    { return c.cfg.Refresh * hostIdleFa
 
 // hostRoute names one client request. A host seen for the first time is looked
 // up by Run in the background, so its first calls keep the other naming steps.
-func (c *Client) hostRoute(env, host, path string) string {
+func (c *Client) hostRoute(env, host, method, path string) string {
 	if host = lookupHost(host); host == "" || env == "" {
 		return ""
 	}
@@ -146,7 +203,7 @@ func (c *Client) hostRoute(env, host, path string) string {
 	if h := c.hosts[k]; h != nil {
 		h.used.Store(now)
 		name := ""
-		if owner := h.ownerFor(path); owner != "" {
+		if owner := h.ownerFor(method, path); owner != "" {
 			if e := c.entries[Key{Service: owner, Env: env}]; e != nil && e.matcher != nil {
 				name = e.matcher.Find(path)
 			}
@@ -263,9 +320,10 @@ func (c *Client) fetchHost(ctx context.Context, k hostKey) hostResult {
 	var ans struct {
 		Owner string `json:"owner"`
 		Rules []struct {
-			Match string `json:"match"`
-			Path  string `json:"path"`
-			Owner string `json:"owner"`
+			Match  string `json:"match"`
+			Path   string `json:"path"`
+			Owner  string `json:"owner"`
+			Method string `json:"method"`
 		} `json:"rules"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&ans); err != nil {
@@ -276,14 +334,15 @@ func (c *Client) fetchHost(ctx context.Context, k hostKey) hostResult {
 	}
 	r := hostResult{status: http.StatusOK, owner: ans.Owner}
 	for _, ar := range ans.Rules {
-		hr := hostRule{match: ar.Match, path: ar.Path, owner: ar.Owner}
-		if hr.owner == "" {
+		hr := hostRule{match: ar.Match, path: ar.Path, owner: ar.Owner, method: ar.Method}
+		if hr.owner == "" || (hr.method != "" && !validMethod(hr.method)) {
 			continue
 		}
 		switch hr.match {
 		case matchExact, matchPrefix:
 		case matchRegex:
-			re, err := regexp.Compile(hr.path)
+			// a gateway's regex route matches the whole path
+			re, err := regexp.Compile("^(?:" + hr.path + ")$")
 			if err != nil {
 				continue
 			}
@@ -293,6 +352,8 @@ func (c *Client) fetchHost(ctx context.Context, k hostKey) hostResult {
 		}
 		r.rules = append(r.rules, hr)
 	}
+	// sorted once here, so a lookup takes the first rule that matches
+	sortRules(r.rules)
 	return r
 }
 

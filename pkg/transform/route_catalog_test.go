@@ -96,7 +96,7 @@ func TestCatalogRoutesNameServerSpansFirstWithDirectionalPolicies(t *testing.T) 
 // fakeHostMatcher names requests to the hosts it knows with their app's routes.
 type fakeHostMatcher map[string]route.Matcher
 
-func (f fakeHostMatcher) FindHost(host, path string) string {
+func (f fakeHostMatcher) FindHost(host, _, path string) string {
 	if m := f[host]; m != nil {
 		return m.Find(path)
 	}
