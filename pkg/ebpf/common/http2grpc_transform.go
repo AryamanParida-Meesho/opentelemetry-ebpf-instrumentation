@@ -606,6 +606,9 @@ func readFrameHeader(buf []byte) (http2.FrameHeader, error) {
 }
 
 func capturedHeaderBlockComplete(buf []byte) bool {
+	if complete, read := headerFramesComplete(buf); read {
+		return complete
+	}
 	if frameOverrunsBeforeHeadersEnd(buf) {
 		return false
 	}
@@ -636,6 +639,87 @@ func capturedHeaderBlockComplete(buf []byte) bool {
 			}
 		}
 	}
+}
+
+// headerFramesComplete reads buf in place when it opens with a HEADERS frame,
+// as a header event's capture does, and reports what reading it with an
+// http2.Framer would: whether the header block ends inside buf, each of its
+// frames valid and in order. read is false for a capture opening with another
+// frame type, left to the Framer.
+func headerFramesComplete(buf []byte) (complete, read bool) {
+	var blockStream uint32 // the stream of a header block awaiting CONTINUATION
+	for p := buf; ; {
+		fh, err := readFrameHeader(p)
+		if err != nil {
+			return false, true
+		}
+		switch {
+		case blockStream != 0:
+			if fh.Type != http2.FrameContinuation || fh.StreamID != blockStream {
+				return false, true // the Framer's frame order check fails it
+			}
+		case fh.Type != http2.FrameHeaders:
+			// a CONTINUATION fails the order check; another type is not ours to read
+			return false, fh.Type == http2.FrameContinuation
+		}
+		payload := p[frameHeaderLen:]
+		if uint64(fh.Length) > uint64(len(payload)) {
+			return false, true // the frame runs past the capture
+		}
+		if fh.Type == http2.FrameHeaders {
+			if _, ok := headersFragment(fh, payload[:fh.Length]); !ok {
+				return false, true
+			}
+		}
+		if fh.Flags&http2.FlagHeadersEndHeaders != 0 {
+			return true, true
+		}
+		blockStream = fh.StreamID
+		p = payload[fh.Length:]
+	}
+}
+
+// headersFragment is the header block fragment of a HEADERS frame's payload p,
+// in place: p without the pad length, priority fields and padding. ok is false
+// where http2.Framer fails the frame.
+func headersFragment(fh http2.FrameHeader, p []byte) (_ []byte, ok bool) {
+	if fh.StreamID == 0 {
+		return nil, false
+	}
+	padLength := 0
+	if fh.Flags&http2.FlagHeadersPadded != 0 {
+		if len(p) < 1 {
+			return nil, false
+		}
+		padLength, p = int(p[0]), p[1:]
+	}
+	if fh.Flags&http2.FlagHeadersPriority != 0 {
+		if len(p) < 5 { // stream dependency and weight
+			return nil, false
+		}
+		p = p[5:]
+	}
+	if len(p) < padLength {
+		return nil, false
+	}
+	return p[:len(p)-padLength], true
+}
+
+// firstHeadersFragment is the header block fragment of buf's first frame when it
+// is a HEADERS frame, read in place. A frame cut by the end of buf is read up to
+// there, as with truncateCapturedFrame.
+func firstHeadersFragment(buf []byte) ([]byte, bool) {
+	fh, err := readFrameHeader(buf)
+	if err != nil || fh.Type != http2.FrameHeaders {
+		return nil, false
+	}
+	payload := buf[frameHeaderLen:]
+	if uint64(fh.Length) <= uint64(len(payload)) {
+		payload = payload[:fh.Length]
+	} else if len(payload) == 0 {
+		return nil, false // nothing of the frame to read
+	}
+	return headersFragment(fh, payload)
 }
 
 // frameOverrunsBeforeHeadersEnd reports, from the frame headers alone, whether a
@@ -1396,15 +1480,11 @@ const (
 // tells a request from a response; a regular header opens trailers only. A
 // W3C-shaped value under a name this decoder cannot resolve is a traceresponse.
 func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
-	frame, err := byteFramer(truncateCapturedFrame(capture)).ReadFrame()
-	if err != nil {
-		return h2OpensUnknown
-	}
-	headers, ok := frame.(*http2.HeadersFrame)
+	frag, ok := firstHeadersFragment(capture)
 	if !ok {
 		return h2OpensUnknown
 	}
-	name, value, ok := dec.PeekFirstField(headers.HeaderBlockFragment())
+	name, value, ok := dec.PeekFirstField(frag)
 	switch {
 	case !ok:
 		return h2OpensUnknown
