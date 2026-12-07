@@ -606,6 +606,9 @@ func readFrameHeader(buf []byte) (http2.FrameHeader, error) {
 }
 
 func capturedHeaderBlockComplete(buf []byte) bool {
+	if frameOverrunsBeforeHeadersEnd(buf) {
+		return false
+	}
 	framer := byteFramer(buf)
 	for {
 		frame, err := framer.ReadFrame()
@@ -633,6 +636,31 @@ func capturedHeaderBlockComplete(buf []byte) bool {
 			}
 		}
 	}
+}
+
+// frameOverrunsBeforeHeadersEnd reports, from the frame headers alone, whether a
+// frame of buf runs past its end before a HEADERS or CONTINUATION frame with
+// END_HEADERS. Such a capture holds no complete header block: reading its
+// frames fails on that frame, but only after allocating a buffer the frame's
+// size, a whole header block for a capture cut after its first bytes.
+func frameOverrunsBeforeHeadersEnd(buf []byte) bool {
+	for p := buf; ; {
+		fh, err := readFrameHeader(p)
+		if err != nil || uint64(fh.Length) > uint64(len(p)-frameHeaderLen) {
+			return true
+		}
+		if fh.Flags&http2.FlagHeadersEndHeaders != 0 && (fh.Type == http2.FrameHeaders || fh.Type == http2.FrameContinuation) {
+			return false
+		}
+		p = p[frameHeaderLen+int(fh.Length):]
+	}
+}
+
+// firstFrameOverruns reports whether buf's first frame claims more payload than
+// buf holds after its header: a capture cut inside that frame.
+func firstFrameOverruns(buf []byte) bool {
+	fh, err := readFrameHeader(buf)
+	return err == nil && uint64(fh.Length) > uint64(len(buf)-frameHeaderLen)
 }
 
 func truncateCapturedFrame(buf []byte) []byte {
@@ -698,7 +726,14 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 	}
 	bLen := len(capture)
 
-	framer := byteFramer(capture)
+	// A capture cut inside its first frame is read as that frame up to the cut
+	// (the retry below). Truncating it first spares reading it whole, which
+	// fails only after allocating a buffer the whole frame's size.
+	frames := capture
+	if bLen > frameHeaderLen && firstFrameOverruns(capture) {
+		frames = truncateCapturedFrame(capture)
+	}
+	framer := byteFramer(frames)
 
 	// We don't set the framer.ReadMetaHeaders function to hpack.NewDecoder because
 	// the http2.MetaHeadersFrame code wants a full grpc buffer with all the fields,

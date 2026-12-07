@@ -113,6 +113,9 @@ type Decoder struct {
 	// of entries between those and the ones tracked since, so references past
 	// the newer ones stay unknown until RealignOn counts the hidden entries.
 	gapAt int
+
+	// trialEnts is the storage countHolds reuses for its trial tables.
+	trialEnts []HeaderField
 }
 
 // NewDecoder returns a new decoder with the provided maximum dynamic

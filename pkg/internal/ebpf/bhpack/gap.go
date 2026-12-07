@@ -155,15 +155,23 @@ func (d *Decoder) countHolds(frag []byte, hidden int, anchor HeaderField) bool {
 		firstField:  true,
 		gapAt:       d.gapAt,
 	}
-	// room for the hidden entries and a few frag inserts without growing
-	trial.dynTab.table.ents = make([]HeaderField, len(d.dynTab.table.ents), len(d.dynTab.table.ents)+hidden+pseudoFieldsMax)
-	copy(trial.dynTab.table.ents, d.dynTab.table.ents)
+	// the trial table reuses d.trialEnts, with room for the hidden entries and a
+	// few frag inserts without growing
+	if need := len(d.dynTab.table.ents) + hidden + pseudoFieldsMax; cap(d.trialEnts) < need {
+		d.trialEnts = make([]HeaderField, 0, need)
+	}
+	trial.dynTab.table.ents = append(d.trialEnts[:0], d.dynTab.table.ents...)
 	trial.fillGap(hidden)
 
 	opening := requestOpening{anchor: anchor}
 	trial.emit = opening.add
 	// a cut block ends mid-field: what decoded before it is all there is
 	_, _ = trial.Write(frag)
+
+	// keep the trial table's storage for the next count, not the fields in it
+	ents := trial.dynTab.table.ents
+	clear(ents)
+	d.trialEnts = ents[:0]
 	return opening.wellFormed()
 }
 
