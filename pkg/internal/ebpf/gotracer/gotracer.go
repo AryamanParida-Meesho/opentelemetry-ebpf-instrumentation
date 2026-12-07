@@ -510,7 +510,7 @@ func (p *Tracer) LoadSpecs() ([]*ebpfcommon.SpecBundle, error) {
 	return []*ebpfcommon.SpecBundle{{
 		Spec:      spec,
 		Objects:   &p.bpfObjects,
-		Constants: p.constants(ebpfconvenience.ScaledMaxEntries(spec.Maps[BpfMapEvents], p.cfg.MapsConfig.GlobalScaleFactor)),
+		Constants: p.constants(ebpfconvenience.ScaledEventsEntries(spec.Maps[BpfMapEvents], p.cfg.MapsConfig.GlobalScaleFactor, p.cfg.MapsConfig.EventsRingBufScaleFactor)),
 	}}, nil
 }
 
