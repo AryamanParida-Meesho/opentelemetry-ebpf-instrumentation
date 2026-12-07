@@ -16,3 +16,6 @@ volatile const bool g_bpf_java_http1_enabled = false;
 volatile const bool g_bpf_loop_enabled = false;
 volatile const u8 g_go_h2_write_fail_step = 0;
 volatile const bool g_traces_ctx_v1_enabled = false;
+// Meesho fork: append every HTTP/2 header block that outgrows the inline
+// capture to its header event, not just a connection's first one.
+volatile const bool g_h2_whole_header_blocks = false;

@@ -221,6 +221,12 @@ func TestBPFVerifierWithConstants(t *testing.T) {
 	forEachCombination(t, "generictracer/BpfRingbufMetrics", generictracerbpf.LoadBpf, []constOption{
 		{"ringbuf_metrics_enabled", []any{true, false}},
 	})
+	// whole HTTP/2 header blocks for every block (the default sends only a
+	// connection's first one whole); the main matrix covers the default
+	forEachCombination(t, "generictracer/BpfH2WholeBlocks", generictracerbpf.LoadBpf, []constOption{
+		{"g_h2_whole_header_blocks", []any{true}},
+		{"g_traces_ctx_v1_enabled", []any{true}},
+	})
 
 	forEachCombination(t, "generictracer/BpfExceptions", generictracerbpf.LoadBpf, []constOption{
 		{"g_bpf_debug", []any{true, false}},

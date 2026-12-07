@@ -215,11 +215,13 @@ static __always_inline u32 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
     http2_conn_info_data_t *conn =
         bpf_map_lookup_elem(&ongoing_http2_connections, &g_ctx->stream.pid_conn);
     event->new_conn_id = conn ? conn->id : 0;
+    u8 first_block = 0;
     if (conn) {
         h2_set_hpack_state(event, conn);
         if (http2_flag_new(conn->flags)) {
             event->hpack_flags |= h2_hpack_new_connection;
             conn->flags &= ~http2_conn_flag_new;
+            first_block = 1;
         }
     } else {
         event->hpack_flags |= h2_hpack_req_unreliable | h2_hpack_resp_unreliable;
@@ -237,7 +239,15 @@ static __always_inline u32 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
 
     const u32 bytes_len = (u32)g_ctx->args.bytes_len;
     const u32 available = bytes_len > g_ctx->pos ? bytes_len - g_ctx->pos : 0;
-    u32 block_len = h2_header_block_append_len(frame->length, frame->flags, available, captured);
+    // Only a connection's first block goes whole by default: it fills the
+    // table userspace tracks. A later block cut at the inline capture hides
+    // only its own insertions, which userspace counts from the next block's
+    // reference to the connection's :authority, so the ring buffer carries no
+    // more than the inline capture for it.
+    u32 block_len = 0;
+    if (first_block || g_h2_whole_header_blocks) {
+        block_len = h2_header_block_append_len(frame->length, frame->flags, available, captured);
+    }
     bpf_clamp_umax(block_len, k_h2_header_block_max);
     if (block_len && bpf_probe_read((unsigned char *)event + sizeof(*event), block_len, buf) != 0) {
         block_len = 0;

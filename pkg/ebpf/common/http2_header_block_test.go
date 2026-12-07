@@ -12,6 +12,7 @@ import (
 	"golang.org/x/net/http2/hpack"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app"
+	"go.opentelemetry.io/obi/pkg/appolly/app/request"
 	"go.opentelemetry.io/obi/pkg/ebpf/ringbuf"
 )
 
@@ -92,27 +93,58 @@ func readH2HeaderRecord(t *testing.T, parseContext *EBPFParseContext, record *ri
 	require.NoError(t, ReadHTTP2HeaderEvent(parseContext, record, allPIDs{}))
 }
 
-// A request block longer than the inline capture, with no whole block appended
-// (one past k_h2_header_block_max), leaves the request table unreliable: the
-// next request's indexed :authority cannot be read, its literal :path can.
-func TestHeaderBlockPastInlineCaptureLosesIndexedAuthority(t *testing.T) {
-	conn := newProxiedConnection(t)
+// observeCutRequests feeds a connection whose first request block is longer
+// than the inline capture and appended nowhere, as the kernel reports it: the
+// later blocks carry the poisoning generation the cut moved the request table
+// to. It returns the spans of the second and third requests.
+func observeCutRequests(t *testing.T, conn proxiedConnection, connID uint64, firstFlags uint8) (request.Span, request.Span) {
+	t.Helper()
 	parseContext := NewEBPFParseContext(nil, nil, nil)
 
-	first := h2Event(conn.first, nil, 820, 1)
+	first := h2Event(conn.first, nil, connID, 1)
+	first.HpackFlags = firstFlags
 	observeH2Headers(t, parseContext, first, EventTypeKHTTP2RequestHeaders)
 	span := completeH2(t, parseContext, first)
 	require.Equal(t, "/api/1.0/catalog", span.Path)
 	require.Equal(t, proxiedAuthority, span.RequestAuthority)
 
-	second := h2Event(conn.second, nil, 820, 3)
-	// the kernel poisons the request table after a block it could not capture whole
-	second.HpackFlags = h2HpackRequestUnreliable
-	second.ReqHpackGen = 1
-	observeH2Headers(t, parseContext, second, EventTypeKHTTP2RequestHeaders)
-	span = completeH2(t, parseContext, second)
-	require.Equal(t, "/api/2.0/product", span.Path)
-	require.Empty(t, span.RequestAuthority)
+	var spans []request.Span
+	for _, next := range []struct {
+		frame    []byte
+		streamID uint32
+	}{{conn.second, 3}, {conn.third, 5}} {
+		event := h2Event(next.frame, nil, connID, next.streamID)
+		// the kernel poisons the request table after a block it could not capture whole
+		event.HpackFlags = h2HpackRequestUnreliable
+		event.ReqHpackGen = 1
+		observeH2Headers(t, parseContext, event, EventTypeKHTTP2RequestHeaders)
+		spans = append(spans, completeH2(t, parseContext, event))
+	}
+	return spans[0], spans[1]
+}
+
+// A request block longer than the inline capture, with no whole block appended
+// (one past k_h2_header_block_max), leaves a gap in the request table. On a
+// connection seen from its start, the next request's reference to the
+// :authority counts the entries the cut hid, so its indexed :authority and the
+// third request's indexed :path read again.
+func TestHeaderBlockPastInlineCaptureRealignsOnAuthority(t *testing.T) {
+	second, third := observeCutRequests(t, newProxiedConnection(t), 820, h2HpackNewConnection)
+	require.Equal(t, "/api/2.0/product", second.Path)
+	require.Equal(t, proxiedAuthority, second.RequestAuthority)
+	require.Equal(t, "/api/1.0/catalog", third.Path)
+	require.Equal(t, proxiedAuthority, third.RequestAuthority)
+}
+
+// On a connection first seen mid-way, an earlier block may have carried another
+// :authority, so nothing anchors the count: the request table restarts after
+// the cut, and the next request's indexed :authority stays unread while its
+// literal :path reads.
+func TestHeaderBlockPastInlineCaptureOnJoinedConnectionLosesIndexedAuthority(t *testing.T) {
+	second, third := observeCutRequests(t, newProxiedConnection(t), 824, 0)
+	require.Equal(t, "/api/2.0/product", second.Path)
+	require.Empty(t, second.RequestAuthority)
+	require.Empty(t, third.RequestAuthority)
 }
 
 // A request block the kernel appends whole keeps the request table in step, so
@@ -145,9 +177,9 @@ func TestAppendedHeaderBlockKeepsIndexedAuthority(t *testing.T) {
 }
 
 // An appended block cut short of its frame (the frame ran past the read, or
-// past k_h2_header_block_max) still yields what precedes the cut, and leaves
-// the table unreliable as an inline-only capture does.
-func TestCutAppendedHeaderBlockLeavesTableUnreliable(t *testing.T) {
+// past k_h2_header_block_max) still yields what precedes the cut, and leaves a
+// gap the next request realigns on, as an inline-only capture does.
+func TestCutAppendedHeaderBlockRealignsOnAuthority(t *testing.T) {
 	conn := newProxiedConnection(t)
 	parseContext := NewEBPFParseContext(nil, nil, nil)
 
@@ -163,7 +195,7 @@ func TestCutAppendedHeaderBlockLeavesTableUnreliable(t *testing.T) {
 	readH2HeaderRecord(t, parseContext, h2HeaderRecord(second, EventTypeKHTTP2RequestHeaders, nil))
 	span := completeH2(t, parseContext, second)
 	require.Equal(t, "/api/2.0/product", span.Path)
-	require.Empty(t, span.RequestAuthority)
+	require.Equal(t, proxiedAuthority, span.RequestAuthority)
 }
 
 // The response side gets the same: a response block past the inline capture,
@@ -218,4 +250,163 @@ func TestAppendedHeaderBlockOfRecord(t *testing.T) {
 	raw := make([]byte, fixed+3)
 	copy(raw[fixed:], []byte{1, 2, 3})
 	require.Equal(t, []byte{1, 2, 3}, h2AppendedHeaderBlock(raw))
+}
+
+// h2Step is one request header event of a connection and the generation and
+// flags the kernel reports with it.
+type h2Step struct {
+	frame    []byte
+	streamID uint32
+	flags    uint8
+	gen      uint8
+}
+
+func observeSteps(t *testing.T, connID uint64, steps ...h2Step) []request.Span {
+	t.Helper()
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	var spans []request.Span
+	for _, step := range steps {
+		event := h2Event(step.frame, nil, connID, step.streamID)
+		event.HpackFlags = step.flags
+		event.ReqHpackGen = step.gen
+		observeH2Headers(t, parseContext, event, EventTypeKHTTP2RequestHeaders)
+		spans = append(spans, completeH2(t, parseContext, event))
+	}
+	return spans
+}
+
+// A generation past the one the cut moved to means a block was lost outright:
+// it may have inserted anything, another :authority included, so the table
+// restarts and the connection anchors nothing from then on.
+func TestLostBlockAfterCutRestartsRequestTable(t *testing.T) {
+	conn := newProxiedConnection(t)
+	spans := observeSteps(t, 825,
+		h2Step{conn.first, 1, h2HpackNewConnection, 0},
+		h2Step{conn.second, 5, h2HpackRequestUnreliable, 2},
+		h2Step{conn.third, 7, h2HpackRequestUnreliable, 2},
+	)
+	require.Equal(t, proxiedAuthority, spans[0].RequestAuthority)
+	require.Equal(t, "/api/2.0/product", spans[1].Path)
+	require.Empty(t, spans[1].RequestAuthority)
+	require.Empty(t, spans[2].RequestAuthority)
+}
+
+const otherAuthority = "other-web.stg.example.int"
+
+func newFramer(t *testing.T) func(fields ...hpack.HeaderField) []byte {
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+	return func(fields ...hpack.HeaderField) []byte {
+		return append([]byte(nil), enc.frame(t, fields)...)
+	}
+}
+
+func getRequest(authority, path string, extra ...hpack.HeaderField) []hpack.HeaderField {
+	return append([]hpack.HeaderField{
+		{Name: ":authority", Value: authority},
+		{Name: ":method", Value: "GET"},
+		{Name: ":path", Value: path},
+		{Name: ":scheme", Value: "http"},
+	}, extra...)
+}
+
+var hiddenFields = []hpack.HeaderField{
+	{Name: "authorization", Value: "Bearer " + strings.Repeat("eyJhbGciOiJIUzI1NiJ9", 24)},
+	{Name: "x-hidden-1", Value: "1"},
+	{Name: "x-hidden-2", Value: "2"},
+}
+
+// A connection that carries a second :authority (a proxy forwarding the
+// original host) anchors nothing: a cut on it restarts the request table. Were
+// the first host still taken as the anchor, the next request's reference to the
+// second host would count to the first one's entry, and name the wrong host.
+func TestSecondAuthorityOnConnectionStopsRealign(t *testing.T) {
+	frame := newFramer(t)
+	first := frame(getRequest(proxiedAuthority, "/a")...)
+	other := frame(getRequest(otherAuthority, "/b")...)
+	cut := frame(getRequest(otherAuthority, "/c", hiddenFields...)...)
+	next := frame(getRequest(otherAuthority, "/d")...)
+	require.Greater(t, len(cut), len(BPFHTTP2Info{}.Data))
+
+	spans := observeSteps(t, 826,
+		h2Step{first, 1, h2HpackNewConnection, 0},
+		h2Step{other, 3, 0, 0},
+		h2Step{cut, 5, 0, 0},
+		h2Step{next, 7, h2HpackRequestUnreliable, 1},
+	)
+	require.Equal(t, otherAuthority, spans[2].RequestAuthority)
+	require.Equal(t, "/d", spans[3].Path)
+	require.Empty(t, spans[3].RequestAuthority)
+}
+
+// A cut block whose :authority falls past the cut may insert another host
+// unseen, so the connection anchors nothing from then on.
+func TestUnreadAuthorityInCutBlockStopsRealign(t *testing.T) {
+	frame := newFramer(t)
+	first := frame(getRequest(proxiedAuthority, "/a")...)
+	cut := frame(
+		hpack.HeaderField{Name: ":method", Value: "GET"},
+		hpack.HeaderField{Name: ":scheme", Value: "http"},
+		hpack.HeaderField{Name: ":path", Value: "/" + strings.Repeat("p", 300)},
+		hpack.HeaderField{Name: ":authority", Value: otherAuthority},
+		hpack.HeaderField{Name: "x-hidden-1", Value: "1"},
+		hpack.HeaderField{Name: "x-hidden-2", Value: "2"},
+		hpack.HeaderField{Name: "x-hidden-3", Value: "3"},
+	)
+	next := frame(getRequest(otherAuthority, "/x")...)
+
+	spans := observeSteps(t, 828,
+		h2Step{first, 1, h2HpackNewConnection, 0},
+		h2Step{cut, 3, 0, 0},
+		h2Step{next, 5, h2HpackRequestUnreliable, 1},
+	)
+	require.Empty(t, spans[1].RequestAuthority)
+	require.Equal(t, "/x", spans[2].Path)
+	require.Empty(t, spans[2].RequestAuthority)
+}
+
+// A connection userspace tracked before its first header block (from a
+// completion or a gRPC detection) cannot vouch that it saw every block, even
+// when that block carries the kernel's new-connection mark.
+func TestConnectionKnownBeforeItsFirstBlockAnchorsNothing(t *testing.T) {
+	conn := newProxiedConnection(t)
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	const connID = 829
+	protocolIsGRPC(parseContext.h2c, connID)
+
+	first := h2Event(conn.first, nil, connID, 1)
+	observeH2Headers(t, parseContext, first, EventTypeKHTTP2RequestHeaders)
+	require.Equal(t, proxiedAuthority, completeH2(t, parseContext, first).RequestAuthority)
+
+	second := h2Event(conn.second, nil, connID, 3)
+	second.HpackFlags = h2HpackRequestUnreliable
+	second.ReqHpackGen = 1
+	observeH2Headers(t, parseContext, second, EventTypeKHTTP2RequestHeaders)
+	require.Empty(t, completeH2(t, parseContext, second).RequestAuthority)
+}
+
+// A completion event can reach userspace after the kernel moved to the cut's
+// generation; it reports that generation as the cut userspace counted, not as
+// a lost block, and the next request still realigns.
+func TestCompletionWithCutGenerationKeepsRealign(t *testing.T) {
+	conn := newProxiedConnection(t)
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+
+	first := h2Event(conn.first, nil, 827, 1)
+	observeH2Headers(t, parseContext, first, EventTypeKHTTP2RequestHeaders)
+	first.HpackFlags = h2HpackRequestUnreliable
+	first.ReqHpackGen = 1
+	require.Equal(t, proxiedAuthority, completeH2(t, parseContext, first).RequestAuthority)
+
+	second := h2Event(conn.second, nil, 827, 3)
+	second.HpackFlags = h2HpackRequestUnreliable
+	second.ReqHpackGen = 1
+	observeH2Headers(t, parseContext, second, EventTypeKHTTP2RequestHeaders)
+	require.Equal(t, proxiedAuthority, completeH2(t, parseContext, second).RequestAuthority)
+}
+
+func TestNextHpackGenSkipsZero(t *testing.T) {
+	require.Equal(t, uint8(1), nextHpackGen(0))
+	require.Equal(t, uint8(8), nextHpackGen(7))
+	require.Equal(t, uint8(1), nextHpackGen(255))
 }

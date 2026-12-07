@@ -72,6 +72,53 @@ type h2Connection struct {
 	// open with a request pseudo-header
 	reqType      uint8
 	reqTypeKnown bool
+
+	// fromStart: the connection's first header block came with the kernel's
+	// new-connection mark, so every request block since was seen, in order.
+	fromStart bool
+	// authority is the :authority this connection's request blocks carry. While
+	// it is the only one ever seen (anchorBroken unset), it anchors the count of
+	// the entries a cut request block hides (bhpack.Decoder.RealignOn).
+	authority    string
+	anchorBroken bool
+	// reqCutGen is the request poisoning generation the kernel moves to for a
+	// cut request block userspace already counts as a gap; 0 when none is due.
+	reqCutGen uint8
+}
+
+// requestAnchor is the field that realigns the request table after a gap, and
+// false while the connection cannot vouch for one.
+func (h2c *h2Connection) requestAnchor() (bhpack.HeaderField, bool) {
+	if !h2c.fromStart || h2c.anchorBroken || h2c.authority == "" {
+		return bhpack.HeaderField{}, false
+	}
+	return bhpack.HeaderField{Name: ":authority", Value: h2c.authority}, true
+}
+
+// noteRequestAuthority records the :authority of a request block. An HTTP/2
+// client keeps one connection per host, so a connection that shows a second
+// one no longer anchors anything. Nor does one with a cut block whose
+// :authority went unread: the cut may hide a host it inserted. A whole block
+// that leaves :authority unread inserted none: it referenced a known one, or
+// sent none.
+func (h2c *h2Connection) noteRequestAuthority(authority string, cut bool) {
+	switch {
+	case authority == "":
+		h2c.anchorBroken = h2c.anchorBroken || cut
+	case h2c.authority == "":
+		h2c.authority = authority
+	case authority != h2c.authority:
+		h2c.anchorBroken = true
+	}
+}
+
+// nextHpackGen is the poisoning generation the kernel moves to after gen
+// (h2_next_hpack_gen): generations skip 0, which means never poisoned.
+func nextHpackGen(gen uint8) uint8 {
+	if gen == ^uint8(0) {
+		return 1
+	}
+	return gen + 1
 }
 
 type h2ResponseMeta struct {
@@ -353,6 +400,15 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 	// desyncs its dynamic table against the peer's, so every later index resolves wrong.
 	if hpackOpensResponse(frag) {
 		return method, path, contentType, authority, ok, true, tp, userAgent
+	}
+
+	// a cut block before this one left the entries it inserted unseen: count
+	// them from this block's reference to the connection's one :authority
+	if h2c.hdec.GapPending() {
+		if anchor, anchored := h2c.requestAnchor(); anchored {
+			realigned := h2c.hdec.RealignOn(frag, anchor)
+			slog.Debug("h2 hpack gap", "conn", connID, "realigned", realigned)
+		}
 	}
 
 	for {
@@ -728,15 +784,46 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 
 // markH2DecodersUnreliable restarts table tracking in each direction where the
 // kernel reports a gap in the header stream it has not reported before.
-func markH2DecodersUnreliable(h2c *h2Connection, event *BPFHTTP2Info) {
+//
+// The kernel marks a cut request block with a new generation right after it
+// sends the block, so that generation is no new gap when userspace counts the
+// cut itself (reqCutGen). Any other new generation is: a block lost outright.
+// A header block built after the cut without it means the kernel did not count
+// the cut; completion events are no such sign, as a stream's completion can
+// carry the generation from its start.
+func markH2DecodersUnreliable(h2c *h2Connection, event *BPFHTTP2Info, headerEvent bool) {
+	cutGen := h2c.reqCutGen
 	if hpackGapSince(&h2c.reqGen, event.ReqHpackGen, event.HpackFlags&h2HpackRequestUnreliable != 0) {
-		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "request", "conn", event.NewConnId, "gen", event.ReqHpackGen)
-		h2c.hdec.MarkUnreliable()
+		h2c.reqCutGen = 0
+		if cutGen != 0 && event.ReqHpackGen == cutGen {
+			slog.Debug("h2 hpack gap already counted", "dir", "request", "conn", event.NewConnId, "gen", cutGen)
+		} else {
+			slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "request", "conn", event.NewConnId, "gen", event.ReqHpackGen)
+			h2c.hdec.MarkUnreliable()
+			// a lost block may have carried another :authority unseen
+			h2c.anchorBroken = true
+		}
+	} else if headerEvent {
+		h2c.reqCutGen = 0
 	}
 	if hpackGapSince(&h2c.respGen, event.RespHpackGen, event.HpackFlags&h2HpackResponseUnreliable != 0) {
 		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "response", "conn", event.NewConnId, "gen", event.RespHpackGen)
 		h2c.hdecRet.MarkUnreliable()
 	}
+}
+
+// markH2RequestCut handles a request block decoded only up to a cut. With an
+// :authority to anchor on, the request table keeps its entries and counts the
+// hidden ones from the next block (bhpack.Decoder.MarkGap); the kernel marks
+// the same cut with its next poisoning generation, which is then no new gap.
+// Without one, tracking restarts after the block.
+func markH2RequestCut(h2c *h2Connection, event *BPFHTTP2Info) {
+	if _, anchored := h2c.requestAnchor(); !anchored {
+		h2c.hdec.MarkUnreliable()
+		return
+	}
+	h2c.hdec.MarkGap()
+	h2c.reqCutGen = nextHpackGen(event.ReqHpackGen)
 }
 
 // decodeOutOfOrder runs decode against throwaway decoders. A block taken outside
@@ -819,15 +906,19 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	if connID == 0 {
 		return nil
 	}
-	h2c := getOrInitH2ConnWithTrust(
-		parseContext.h2c, connID, event.HpackFlags&h2HpackNewConnection != 0,
-	)
+	newConn := event.HpackFlags&h2HpackNewConnection != 0
+	known := parseContext.h2c.Contains(connID)
+	h2c := getOrInitH2ConnWithTrust(parseContext.h2c, connID, newConn)
 	if h2c == nil {
 		return nil
 	}
-	markH2DecodersUnreliable(h2c, event)
+	if newConn && !known {
+		h2c.fromStart = true
+	}
+	markH2DecodersUnreliable(h2c, event, true)
 	// The fields before the cut of a truncated block still decode in order, but
-	// the insertions after it are unseen, so tracking restarts after the block.
+	// the insertions after it are unseen: the request side counts them later
+	// from the connection's :authority, tracking restarts after the block else.
 	capture := h2HeaderCapture(event, block)
 	truncated := !capturedHeaderBlockComplete(capture)
 	if truncated {
@@ -856,8 +947,9 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	case EventTypeKHTTP2RequestHeaders:
 		stream.requestSeen = true
 		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: *event, capture: capture})
+		h2c.noteRequestAuthority(span.RequestAuthority, truncated)
 		if truncated {
-			h2c.hdec.MarkUnreliable()
+			markH2RequestCut(h2c, event)
 		}
 		if err != nil {
 			return err
@@ -937,7 +1029,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	if h2c == nil {
 		return request.Span{}, true, nil
 	}
-	markH2DecodersUnreliable(h2c, event)
+	markH2DecodersUnreliable(h2c, event, false)
 	if event.StreamId == 0 {
 		return http2EventToSpan(parseContext, &pendingH2Event{
 			event:    *event,

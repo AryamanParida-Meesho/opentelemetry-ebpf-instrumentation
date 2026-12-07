@@ -107,6 +107,12 @@ type Decoder struct {
 	// entries are unknown and resolve to <BAD INDEX>. It clears once the tracked
 	// entries fill the table, as no unknown entry can remain beside them.
 	partial bool
+
+	// gapAt is, while a gap is pending, how many of the tracked entries predate
+	// it, and -1 when none is (see MarkGap). The peer inserted an unknown number
+	// of entries between those and the ones tracked since, so references past
+	// the newer ones stay unknown until RealignOn counts the hidden entries.
+	gapAt int
 }
 
 // NewDecoder returns a new decoder with the provided maximum dynamic
@@ -117,6 +123,7 @@ func NewDecoder(maxDynamicTableSize uint32, emitFunc func(f HeaderField)) *Decod
 		emit:        emitFunc,
 		emitEnabled: true,
 		firstField:  true,
+		gapAt:       -1,
 	}
 	d.dynTab.table.init()
 	d.dynTab.allowedMaxSize = maxDynamicTableSize
@@ -160,7 +167,7 @@ func (d *Decoder) EmitEnabled() bool { return d.emitEnabled }
 // underlying buffers for garbage reasons.
 
 func (d *Decoder) SetMaxDynamicTableSize(v uint32) {
-	d.dynTab.setMaxSize(v)
+	d.evicted(d.dynTab.setMaxSize(v))
 }
 
 // SetAllowedMaxDynamicTableSize sets the upper bound that the encoded
@@ -178,9 +185,10 @@ type dynamicTable struct {
 	allowedMaxSize uint32 // maxSize may go up to this, inclusive
 }
 
-func (dt *dynamicTable) setMaxSize(v uint32) {
+// setMaxSize returns how many entries it evicted.
+func (dt *dynamicTable) setMaxSize(v uint32) int {
 	dt.maxSize = v
-	dt.evict()
+	return dt.evict()
 }
 
 // reset drops every entry while keeping the size limits.
@@ -190,20 +198,22 @@ func (dt *dynamicTable) reset() {
 	dt.size = 0
 }
 
-func (dt *dynamicTable) add(f HeaderField) {
+// add returns how many entries it evicted.
+func (dt *dynamicTable) add(f HeaderField) int {
 	dt.table.addEntry(f)
 	dt.size += f.Size()
-	dt.evict()
+	return dt.evict()
 }
 
-// If we're too big, evict old stuff.
-func (dt *dynamicTable) evict() {
+// If we're too big, evict old stuff. Returns how many entries it evicted.
+func (dt *dynamicTable) evict() int {
 	var n int
 	for dt.size > dt.maxSize && n < dt.table.len() {
 		dt.size -= dt.table.ents[n].Size()
 		n++
 	}
 	dt.table.evictOldest(n)
+	return n
 }
 
 func (d *Decoder) maxTableIndex() int {
@@ -222,6 +232,10 @@ func (d *Decoder) at(i uint64) (hf HeaderField, ok bool) {
 		return staticTable.ents[i-1], true
 	}
 	if i > uint64(d.maxTableIndex()) {
+		return
+	}
+	if d.gapAt >= 0 && int(i)-staticTable.len() > d.dynTab.table.len()-d.gapAt {
+		// past the entries tracked since the gap: hidden or from before it
 		return
 	}
 	// In the dynamic table, newer entries have lower indices.
@@ -398,23 +412,40 @@ func (d *Decoder) DebugState() (entries int, size uint32, partial bool) {
 func (d *Decoder) MarkUnreliable() {
 	d.dynTab.reset()
 	d.partial = true
+	d.gapAt = -1
 }
 
 // lookupFailed handles a reference past the tracked table. While fully in sync
 // that means insertions were missed, so the table can no longer be trusted;
-// while partial it is just a reference to an entry from before the gap.
+// while partial or with a gap pending it is just a reference to an entry the
+// gap hides or that predates it.
 func (d *Decoder) lookupFailed() {
-	if !d.partial {
+	if !d.partial && d.gapAt < 0 {
 		d.MarkUnreliable()
 	}
 }
 
-// noteInsert leaves partial mode once the tracked entries leave no room for an
-// unknown one in the peer's table.
+// insert adds an entry the peer inserted.
+func (d *Decoder) insert(hf HeaderField) {
+	d.evicted(d.dynTab.add(hf))
+	d.noteInsert()
+}
+
+// evicted keeps a pending gap's count of older entries in step with evictions,
+// which always take the oldest entries first.
+func (d *Decoder) evicted(n int) {
+	if d.gapAt > 0 {
+		d.gapAt = max(d.gapAt-n, 0)
+	}
+}
+
+// noteInsert leaves partial mode, or drops a pending gap, once the entries
+// tracked since leave no room for an unknown one in the peer's table.
 func (d *Decoder) noteInsert() {
 	if d.partial && d.dynTab.size+entryOverhead > d.dynTab.maxSize {
 		d.partial = false
 	}
+	d.dropGapWhenFull()
 }
 
 // (same invariants and behavior as parseHeaderFieldRepr)
@@ -460,8 +491,7 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 	if it.indexed() {
 		// an entry with an unknown name is still added: skipping it would shift
 		// every later index against the peer's table
-		d.dynTab.add(hf)
-		d.noteInsert()
+		d.insert(hf)
 	}
 	hf.Sensitive = it.sensitive()
 	if hf.Name == unknownName {
@@ -498,7 +528,7 @@ func (d *Decoder) parseDynamicTableSizeUpdate() error {
 	if size > uint64(d.dynTab.allowedMaxSize) {
 		return DecodingError{errors.New("dynamic table size update too large")}
 	}
-	d.dynTab.setMaxSize(uint32(size))
+	d.evicted(d.dynTab.setMaxSize(uint32(size)))
 	d.tableSizeUpdates++
 	d.buf = buf
 	return nil
