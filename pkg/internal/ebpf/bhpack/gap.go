@@ -3,6 +3,8 @@
 
 package bhpack // import "go.opentelemetry.io/obi/pkg/internal/ebpf/bhpack"
 
+import "slices"
+
 // A gap is a header block cut short: the fields before the cut were decoded,
 // but the entries the peer inserted after it went unseen. Unlike a lost block,
 // a gap leaves the tracked entries exact. Only their indices are off, by the
@@ -107,20 +109,14 @@ func (d *Decoder) uniqueOlderEntry(want HeaderField) int {
 // field, a lower bound of the hidden one, so the table never evicts an entry
 // before the peer does.
 func (d *Decoder) fillGap(hidden int) {
-	old := d.dynTab.table.ents
-	var t headerFieldTable
-	t.init()
-	for _, f := range old[:d.gapAt] {
-		t.addEntry(f)
+	if hidden > 0 {
+		unknown := make([]HeaderField, hidden)
+		for i := range unknown {
+			unknown[i].Name = unknownName
+		}
+		d.dynTab.table.ents = slices.Insert(d.dynTab.table.ents, d.gapAt, unknown...)
+		d.dynTab.size += uint32(hidden) * entryOverhead
 	}
-	for range hidden {
-		t.addEntry(HeaderField{Name: unknownName})
-	}
-	for _, f := range old[d.gapAt:] {
-		t.addEntry(f)
-	}
-	d.dynTab.table = t
-	d.dynTab.size += uint32(hidden) * entryOverhead
 	d.gapAt = -1
 	d.dynTab.evict()
 }
@@ -159,49 +155,63 @@ func (d *Decoder) countHolds(frag []byte, hidden int, anchor HeaderField) bool {
 		firstField:  true,
 		gapAt:       d.gapAt,
 	}
-	trial.dynTab.table.init()
-	for _, f := range d.dynTab.table.ents {
-		trial.dynTab.table.addEntry(f)
-	}
+	// room for the hidden entries and a few frag inserts without growing
+	trial.dynTab.table.ents = make([]HeaderField, len(d.dynTab.table.ents), len(d.dynTab.table.ents)+hidden+pseudoFieldsMax)
+	copy(trial.dynTab.table.ents, d.dynTab.table.ents)
 	trial.fillGap(hidden)
 
-	var fields []HeaderField
-	trial.emit = func(f HeaderField) { fields = append(fields, f) }
+	opening := requestOpening{anchor: anchor}
+	trial.emit = opening.add
 	// a cut block ends mid-field: what decoded before it is all there is
 	_, _ = trial.Write(frag)
-	return opensWellFormedRequest(fields, anchor)
+	return opening.wellFormed()
 }
 
 // opensWellFormedRequest reports whether fields open with a request's
 // pseudo-header fields: each of :method, :scheme, :path and anchor's name
 // once, anchor's with anchor's value, and none after a regular or unknown one.
 func opensWellFormedRequest(fields []HeaderField, anchor HeaderField) bool {
-	var method, scheme, path, anchors int
-	regular := false
+	opening := requestOpening{anchor: anchor}
 	for _, f := range fields {
-		if !f.IsPseudo() {
-			regular = true // also an unknown field: badIndexName opens with '<'
-			continue
-		}
-		if regular {
-			return false
-		}
-		switch f.Name {
-		case ":method":
-			method++
-		case ":scheme":
-			scheme++
-		case ":path":
-			path++
-		}
-		if f.Name == anchor.Name {
-			if f.Value != anchor.Value {
-				return false
-			}
-			anchors++
-		}
+		opening.add(f)
 	}
-	return method == 1 && scheme == 1 && path == 1 && anchors == 1
+	return opening.wellFormed()
+}
+
+// requestOpening checks a block's fields as they decode (opensWellFormedRequest).
+type requestOpening struct {
+	anchor                        HeaderField
+	method, scheme, path, anchors int
+	regular, bad                  bool
+}
+
+func (o *requestOpening) add(f HeaderField) {
+	if !f.IsPseudo() {
+		o.regular = true // also an unknown field: badIndexName opens with '<'
+		return
+	}
+	if o.regular {
+		o.bad = true
+		return
+	}
+	switch f.Name {
+	case ":method":
+		o.method++
+	case ":scheme":
+		o.scheme++
+	case ":path":
+		o.path++
+	}
+	if f.Name == o.anchor.Name {
+		if f.Value != o.anchor.Value {
+			o.bad = true
+		}
+		o.anchors++
+	}
+}
+
+func (o *requestOpening) wellFormed() bool {
+	return !o.bad && o.method == 1 && o.scheme == 1 && o.path == 1 && o.anchors == 1
 }
 
 // openingRef is an indexed field representation among a block's opening fields.

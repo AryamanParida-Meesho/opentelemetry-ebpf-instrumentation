@@ -34,7 +34,9 @@ type headerFieldTable struct {
 	evictCount uint64
 
 	// byName maps a HeaderField name to the unique id of the newest entry with
-	// the same name. See above for a definition of "unique id".
+	// the same name. See above for a definition of "unique id". Only the static
+	// table has it, and byNameValue: this package only decodes, and a decoder
+	// never searches its dynamic table, so that table does without them.
 	byName map[string]uint64
 
 	// byNameValue maps a HeaderField name/value pair to the unique id of the newest
@@ -46,11 +48,6 @@ type pairNameValue struct {
 	name, value string
 }
 
-func (t *headerFieldTable) init() {
-	t.byName = make(map[string]uint64)
-	t.byNameValue = make(map[pairNameValue]uint64)
-}
-
 // len reports the number of entries in the table.
 func (t *headerFieldTable) len() int {
 	return len(t.ents)
@@ -58,9 +55,11 @@ func (t *headerFieldTable) len() int {
 
 // addEntry adds a new entry.
 func (t *headerFieldTable) addEntry(f HeaderField) {
-	id := uint64(t.len()) + t.evictCount + 1
-	t.byName[f.Name] = id
-	t.byNameValue[pairNameValue{f.Name, f.Value}] = id
+	if t.byName != nil {
+		id := uint64(t.len()) + t.evictCount + 1
+		t.byName[f.Name] = id
+		t.byNameValue[pairNameValue{f.Name, f.Value}] = id
+	}
 	t.ents = append(t.ents, f)
 }
 
@@ -70,6 +69,9 @@ func (t *headerFieldTable) evictOldest(n int) {
 		panic(fmt.Sprintf("evictOldest(%v) on table with %v entries", n, t.len()))
 	}
 	for k := range n {
+		if t.byName == nil {
+			break
+		}
 		f := t.ents[k]
 		id := t.evictCount + uint64(k) + 1
 		if t.byName[f.Name] == id {

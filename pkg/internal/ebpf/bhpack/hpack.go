@@ -125,7 +125,6 @@ func NewDecoder(maxDynamicTableSize uint32, emitFunc func(f HeaderField)) *Decod
 		firstField:  true,
 		gapAt:       -1,
 	}
-	d.dynTab.table.init()
 	d.dynTab.allowedMaxSize = maxDynamicTableSize
 	d.dynTab.setMaxSize(maxDynamicTableSize)
 	return d
@@ -194,7 +193,6 @@ func (dt *dynamicTable) setMaxSize(v uint32) int {
 // reset drops every entry while keeping the size limits.
 func (dt *dynamicTable) reset() {
 	dt.table = headerFieldTable{}
-	dt.table.init()
 	dt.size = 0
 }
 
