@@ -75,3 +75,20 @@ func TestScaleUpStillScalesTrackedSockCookies(t *testing.T) {
 
 	assert.Equal(t, uint32(131070), spec.Maps["tracked_sock_cookies"].MaxEntries)
 }
+
+// events_ringbuf_scale_factor grows the events ring buffer alone
+func TestEventsRingBufScalesAlone(t *testing.T) {
+	spec := &ebpf.CollectionSpec{
+		Maps: map[string]*ebpf.MapSpec{
+			"events":    {Type: ebpf.RingBuf, MaxEntries: 1 << 20},
+			"other_lru": {Type: ebpf.LRUHash, KeySize: 8, ValueSize: 8, MaxEntries: 1024},
+		},
+	}
+
+	cfg := &obi.Config{}
+	cfg.EBPF.MapsConfig = config.MapsConfig{EventsRingBufScaleFactor: 3}
+	setupBPFMapSizes(spec, cfg)
+
+	assert.Equal(t, uint32(8<<20), spec.Maps["events"].MaxEntries)
+	assert.Equal(t, uint32(1024), spec.Maps["other_lru"].MaxEntries)
+}

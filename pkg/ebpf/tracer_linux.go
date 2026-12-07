@@ -222,6 +222,7 @@ func setupBPFMapSizes(spec *ebpf.CollectionSpec, cfg *obi.Config) {
 	cookiesDeclared := trackedSockCookiesSize(spec)
 
 	ebpfconvenience.SetupMapSizes(spec, cfg.EBPF.MapsConfig.GlobalScaleFactor)
+	ebpfconvenience.SetupEventsRingBufSize(spec, cfg.EBPF.MapsConfig.EventsRingBufScaleFactor)
 
 	keepTrackedSockCookiesAtLeast(spec, cookiesDeclared)
 }

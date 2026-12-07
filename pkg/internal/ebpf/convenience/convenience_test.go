@@ -109,6 +109,47 @@ func TestSetupMapSizes_ClampToMin(t *testing.T) {
 	}
 }
 
+// The events ring buffer scales by its own factor on top of the global one;
+// every other map, another ring buffer included, scales by the global one only.
+func TestSetupEventsRingBufSize(t *testing.T) {
+	for _, tc := range []struct{ global, events int }{{0, 3}, {1, 2}, {0, -2}, {-1, 1}, {2, 0}, {3, 3}} {
+		spec := makeSpec(map[string]*ebpf.MapSpec{
+			EventsRingBuf: {Type: ebpf.RingBuf, MaxEntries: 1 << 20},
+			"other_ring":  {Type: ebpf.RingBuf, MaxEntries: 1 << 20},
+			"other_hash":  {Type: ebpf.Hash, MaxEntries: 1 << 12},
+		})
+		events := *spec.Maps[EventsRingBuf]
+		SetupMapSizes(spec, tc.global)
+		SetupEventsRingBufSize(spec, tc.events)
+
+		want := min(uint32(1<<20)<<(tc.global+3)>>3<<(tc.events+3)>>3, MaxMapEntries)
+		if got := spec.Maps[EventsRingBuf].MaxEntries; got != want {
+			t.Errorf("global %d, events %d: events ring buffer %d, want %d", tc.global, tc.events, got, want)
+		}
+		if got := ScaledEventsEntries(&events, tc.global, tc.events); got != want {
+			t.Errorf("global %d, events %d: ScaledEventsEntries %d, want %d", tc.global, tc.events, got, want)
+		}
+		if got, want := spec.Maps["other_ring"].MaxEntries, uint32(1<<20)<<(tc.global+3)>>3; got != want {
+			t.Errorf("global %d, events %d: other ring buffer %d, want %d", tc.global, tc.events, got, want)
+		}
+		if got, want := spec.Maps["other_hash"].MaxEntries, uint32(1<<12)<<(tc.global+3)>>3; got != want {
+			t.Errorf("global %d, events %d: other map %d, want %d", tc.global, tc.events, got, want)
+		}
+	}
+}
+
+// A map of another type under the events name, or none, is left as it is.
+func TestSetupEventsRingBufSizeOnlyScalesARingBuf(t *testing.T) {
+	spec := makeSpec(map[string]*ebpf.MapSpec{
+		EventsRingBuf: {Type: ebpf.Hash, MaxEntries: 1 << 12},
+	})
+	SetupEventsRingBufSize(spec, 3)
+	if got := spec.Maps[EventsRingBuf].MaxEntries; got != 1<<12 {
+		t.Errorf("a hash named events: got %d, want %d", got, 1<<12)
+	}
+	SetupEventsRingBufSize(makeSpec(map[string]*ebpf.MapSpec{}), 3)
+}
+
 func TestSetupMapSizes_SkipsNonResizableTypes(t *testing.T) {
 	spec := makeSpec(map[string]*ebpf.MapSpec{
 		"prog_array": {Type: ebpf.ProgramArray, MaxEntries: 256},

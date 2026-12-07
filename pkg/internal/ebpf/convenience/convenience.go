@@ -142,6 +142,28 @@ func SetupMapSizes(spec *ebpf.CollectionSpec, globalScaleFactor int) {
 	}
 }
 
+// EventsRingBuf is the ring buffer every request event goes through.
+const EventsRingBuf = "events"
+
+// SetupEventsRingBufSize scales the spec's events ring buffer by
+// eventsScaleFactor, after SetupMapSizes, leaving every other map as it is.
+func SetupEventsRingBufSize(spec *ebpf.CollectionSpec, eventsScaleFactor int) {
+	if events := spec.Maps[EventsRingBuf]; events != nil && events.Type == ebpf.RingBuf {
+		events.MaxEntries = ScaledMaxEntries(events, eventsScaleFactor)
+	}
+}
+
+// ScaledEventsEntries is the size SetupMapSizes and SetupEventsRingBufSize give
+// the events ring buffer mSpec.
+func ScaledEventsEntries(mSpec *ebpf.MapSpec, globalScaleFactor, eventsScaleFactor int) uint32 {
+	scaled := *mSpec
+	scaled.MaxEntries = ScaledMaxEntries(mSpec, globalScaleFactor)
+	if scaled.Type != ebpf.RingBuf {
+		return scaled.MaxEntries
+	}
+	return ScaledMaxEntries(&scaled, eventsScaleFactor)
+}
+
 func ScaledMaxEntries(mSpec *ebpf.MapSpec, globalScaleFactor int) uint32 {
 	oldEntries := mSpec.MaxEntries
 

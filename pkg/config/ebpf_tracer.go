@@ -39,6 +39,10 @@ type MapsConfig struct {
 	//   < 0: shrinks size (1/2 per step)
 	//   = 0: no change
 	GlobalScaleFactor int `yaml:"global_scale_factor" validate:"gte=-3,lte=3"`
+	// EventsRingBufScaleFactor scales the events ring buffer, the one every
+	// request event goes through, in powers of two on top of GlobalScaleFactor,
+	// and leaves every other map as it is: 3 makes the 1 MiB buffer 8 MiB.
+	EventsRingBufScaleFactor int `yaml:"events_ringbuf_scale_factor" validate:"gte=-3,lte=3"`
 }
 
 // EBPFTracer configuration for eBPF programs
