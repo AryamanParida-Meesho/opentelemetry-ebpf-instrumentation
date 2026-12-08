@@ -750,6 +750,12 @@ func firstFrameOverruns(buf []byte) bool {
 }
 
 func truncateCapturedFrame(buf []byte) []byte {
+	return truncateCapturedFrameInto(nil, buf)
+}
+
+// truncateCapturedFrameInto is truncateCapturedFrame making its copy, when it
+// needs one, over dst's storage. buf itself is never written.
+func truncateCapturedFrameInto(dst, buf []byte) []byte {
 	if len(buf) <= frameHeaderLen {
 		return buf
 	}
@@ -757,7 +763,7 @@ func truncateCapturedFrame(buf []byte) []byte {
 	if err != nil || fh.Length <= uint32(len(buf)-frameHeaderLen) {
 		return buf
 	}
-	truncated := append([]byte(nil), buf...)
+	truncated := append(dst[:0], buf...)
 	newLen := len(truncated) - frameHeaderLen
 	truncated[0] = uint8(newLen >> 16)
 	truncated[1] = uint8(newLen >> 8)
@@ -775,7 +781,8 @@ func readResponseMeta(parseContext *EBPFParseContext, connID uint64, event *BPFH
 }
 
 func readResponseMetaBuf(parseContext *EBPFParseContext, connID uint64, buf []byte, streamID uint32) h2ResponseMeta {
-	retFramer := byteFramer(truncateCapturedFrame(buf))
+	frames := &parseContext.h2frames
+	retFramer := frames.framer(frames.truncate(buf))
 	for {
 		frame, err := retFramer.ReadFrame()
 		if err != nil {
@@ -815,11 +822,12 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 	// A capture cut inside its first frame is read as that frame up to the cut
 	// (the retry below). Truncating it first spares reading it whole, which
 	// fails only after allocating a buffer the whole frame's size.
+	captureFrames := &parseContext.h2frames
 	frames := capture
 	if bLen > frameHeaderLen && firstFrameOverruns(capture) {
-		frames = truncateCapturedFrame(capture)
+		frames = captureFrames.truncate(capture)
 	}
-	framer := byteFramer(frames)
+	framer := captureFrames.framer(frames)
 
 	// We don't set the framer.ReadMetaHeaders function to hpack.NewDecoder because
 	// the http2.MetaHeadersFrame code wants a full grpc buffer with all the fields,
@@ -841,9 +849,9 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 			// We don't care about what's all in this request, we want to see if we can
 			// find the method and path, so we attempt to adjust the frame size and re-read.
 			if strings.Contains(err.Error(), "unexpected EOF") && bLen > frameHeaderLen {
-				truncated := truncateCapturedFrame(capture)
+				truncated := captureFrames.truncate(capture)
 				if len(truncated) == bLen && !bytes.Equal(truncated, capture) {
-					framer = byteFramer(truncated)
+					framer = captureFrames.framer(truncated)
 
 					f, err = framer.ReadFrame()
 					if err == nil {
