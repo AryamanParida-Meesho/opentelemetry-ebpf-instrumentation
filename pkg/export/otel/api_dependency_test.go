@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
 	"go.opentelemetry.io/otel/metric/embedded"
 
+	attr "go.opentelemetry.io/obi/pkg/export/attributes/names"
 	instrument "go.opentelemetry.io/obi/pkg/export/otel/metric/api/metric"
 )
 
@@ -391,6 +392,62 @@ func TestAPIDep_EntryCounterCountsEveryEntry(t *testing.T) {
 	require.Len(t, entries.adds, 2, "one per entry span, alias not counted twice")
 	assert.Equal(t, "POST /stock", entries.adds[0]["entry_api"])
 	assert.Equal(t, "inventory.prd.meesho.int", entries.adds[0]["entry_host"])
+}
+
+type discardCounter struct{ embedded.Int64Counter }
+
+func (discardCounter) Add(context.Context, int64, ...instrument.AddOption) {}
+func (discardCounter) Remove(context.Context, ...instrument.RemoveOption)  {}
+
+func TestAPIDep_RepeatedSpansKeepTheirLabels(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	entries := tr.entries.(*fakeCounter)
+	tr.instance = "pod-1"
+
+	entry := apiDepEntry{api: "POST /checkout", key: "/checkout", host: "checkout"}
+	rec := apiDepRecord{entry: entry, join: "span", call: apiDepCall{
+		dstAPI: "GET /stock", dstKey: "/stock", serverAddr: "svc-b", parented: true,
+	}}
+	for range 3 {
+		tr.recordEntry(&entry, "", apiDepPlace{})
+		tr.recordPair(&rec, "", apiDepPlace{})
+	}
+	// the instance learns its cluster and zone after its first spans
+	zoned := apiDepPlace{zone: "zone-a", region: "region-1"}
+	tr.recordEntry(&entry, "cluster-1", zoned)
+	tr.recordPair(&rec, "cluster-1", zoned)
+
+	for name, adds := range map[string][]map[string]string{"entries": entries.adds, "pairs": c.adds} {
+		require.Len(t, adds, 4, name)
+		assert.Equal(t, adds[0], adds[1], name)
+		assert.Equal(t, adds[0], adds[2], name)
+		assert.Equal(t, "pod-1", adds[0][string(attr.ServiceInstanceID.OTEL())], name)
+		assert.Equal(t, tr.epoch, adds[0][apiDepEpochLabel], name)
+		assert.NotContains(t, adds[0], "zone", name)
+		assert.NotContains(t, adds[0], string(attr.K8sClusterName.OTEL()), name)
+		assert.Equal(t, "zone-a", adds[3]["zone"], name)
+		assert.Equal(t, "region-1", adds[3]["region"], name)
+		assert.Equal(t, "cluster-1", adds[3][string(attr.K8sClusterName.OTEL())], name)
+		assert.Equal(t, "POST /checkout", adds[3]["entry_api"], name)
+	}
+	assert.Equal(t, "w3c", c.adds[3]["parented"])
+	assert.Equal(t, "GET /stock", c.adds[3]["dst_api"])
+
+	// a repeated entry and call reuse their label sets; labels that change
+	// every time are built every time
+	tr.counter, tr.entries = discardCounter{}, discardCounter{}
+	repeated := testing.AllocsPerRun(200, func() {
+		tr.recordEntry(&entry, "cluster-1", zoned)
+		tr.recordPair(&rec, "cluster-1", zoned)
+	})
+	places := [2]apiDepPlace{zoned, {zone: "zone-b", region: "region-1"}}
+	i := 0
+	changing := testing.AllocsPerRun(200, func() {
+		i++
+		tr.recordEntry(&entry, "cluster-1", places[i%2])
+		tr.recordPair(&rec, "cluster-1", places[i%2])
+	})
+	assert.Less(t, repeated, changing)
 }
 
 // internalSpan is a span the app's own OTel SDK started under parent

@@ -84,6 +84,7 @@ const (
 	apiDepMaxLinkDepth       = 8     // internal spans followed up to an entry
 	apiDepMaxPairs           = 2048  // distinct label pairs per instance
 	apiDepMaxEntryKeys       = 8192  // distinct entry label sets per instance (callers multiply them)
+	apiDepMaxPairSets        = 8192  // pair label sets kept built (parented, join and server vary per pair)
 
 	// apiDepSettle lets entry spans delivered slightly out of order arrive
 	// before a call without an exact parent is attributed.
@@ -179,7 +180,10 @@ type apiDepTracker struct {
 	// waiting holds the traces that have calls not yet attributed.
 	waiting map[trace2.TraceID]struct{}
 	pairs   map[[4]string]struct{}
-	hosts   map[apiDepEntryKey]struct{}
+	// hosts and pairSet keep each counter's label set built, so a repeated
+	// entry or call is counted without building (sorting and hashing) it again
+	hosts   map[apiDepEntryKey]apiDepSet
+	pairSet map[apiDepPairLabels]apiDepSet
 
 	// cluster is the k8s cluster name, captured once from the first span's
 	// service metadata and emitted as a datapoint attribute so it survives
@@ -210,7 +214,8 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		traces:  map[trace2.TraceID]*apiDepTrace{},
 		waiting: map[trace2.TraceID]struct{}{},
 		pairs:   map[[4]string]struct{}{},
-		hosts:   map[apiDepEntryKey]struct{}{},
+		hosts:   map[apiDepEntryKey]apiDepSet{},
+		pairSet: map[apiDepPairLabels]apiDepSet{},
 		placer:  placer,
 		epoch:   strconv.FormatInt(time.Now().UnixNano(), 36),
 	}
@@ -621,30 +626,54 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 	key := apiDepEntryKey{api: e.api, key: e.key, host: e.host, client: e.client}
 	a.mu.Lock()
 	instance := a.instance
-	_, known := a.hosts[key]
-	if !known {
-		if len(a.hosts) >= apiDepMaxEntryKeys {
-			a.mu.Unlock()
-			a.countOverflow(instance)
-			return
+	cached, known := a.hosts[key]
+	if !known && len(a.hosts) >= apiDepMaxEntryKeys {
+		a.mu.Unlock()
+		a.countOverflow(instance)
+		return
+	}
+	if !known || !cached.builtFor(cluster, instance, local) {
+		attrs := []attribute.KeyValue{
+			attribute.String("entry_api", e.api),
+			attribute.String("entry_key", e.key),
+			attribute.String("entry_host", e.host),
 		}
-		a.hosts[key] = struct{}{}
+		if cluster != "" {
+			attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
+		}
+		attrs = a.appendIdentity(attrs, instance)
+		attrs = appendLocal(attrs, local)
+		attrs = appendIfSet(attrs, "client_cluster", e.client.cluster)
+		attrs = appendIfSet(attrs, "client_zone", e.client.zone)
+		attrs = appendIfSet(attrs, "client_workload", e.client.workload)
+		cached = newAPIDepSet(attrs, cluster, instance, local)
+		a.hosts[key] = cached
 	}
 	a.mu.Unlock()
-	attrs := []attribute.KeyValue{
-		attribute.String("entry_api", e.api),
-		attribute.String("entry_key", e.key),
-		attribute.String("entry_host", e.host),
-	}
-	if cluster != "" {
-		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
-	}
-	attrs = a.appendIdentity(attrs, instance)
-	attrs = appendLocal(attrs, local)
-	attrs = appendIfSet(attrs, "client_cluster", e.client.cluster)
-	attrs = appendIfSet(attrs, "client_zone", e.client.zone)
-	attrs = appendIfSet(attrs, "client_workload", e.client.workload)
-	a.entries.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
+	a.entries.Add(a.ctx, 1, instrument.WithAttributeSet(cached.set))
+}
+
+// apiDepSet is a counter's label set with the tracker context it was built
+// for: the cluster, instance and local place, which a span may learn later.
+type apiDepSet struct {
+	set      attribute.Set
+	cluster  string
+	instance string
+	local    apiDepPlace
+}
+
+func newAPIDepSet(attrs []attribute.KeyValue, cluster, instance string, local apiDepPlace) apiDepSet {
+	return apiDepSet{set: attribute.NewSet(attrs...), cluster: cluster, instance: instance, local: local}
+}
+
+func (s *apiDepSet) builtFor(cluster, instance string, local apiDepPlace) bool {
+	return s.cluster == cluster && s.instance == instance && s.local == local
+}
+
+// apiDepPairLabels are the call-specific labels of an entry -> egress pair.
+type apiDepPairLabels struct {
+	entryAPI, entryHost, dstAPI, dstKey, serverAddr string
+	parented, join, serverWorkload, serverZone      string
 }
 
 func (a *apiDepTracker) record(records []apiDepRecord, cluster string, local apiDepPlace) {
@@ -686,18 +715,6 @@ func appendIfSet(attrs []attribute.KeyValue, key, value string) []attribute.KeyV
 // (same trace id, no parent span). join says how the entry was chosen.
 func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDepPlace) {
 	key := [4]string{r.entry.api, r.entry.host, r.call.dstAPI, r.call.dstKey}
-	a.mu.Lock()
-	instance := a.instance
-	_, known := a.pairs[key]
-	if !known {
-		if len(a.pairs) >= apiDepMaxPairs {
-			a.mu.Unlock()
-			a.countOverflow(instance)
-			return
-		}
-		a.pairs[key] = struct{}{}
-	}
-	a.mu.Unlock()
 	parented := "inferred"
 	switch {
 	case r.entry.viaAlias:
@@ -705,21 +722,45 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDep
 	case r.call.parented:
 		parented = "w3c"
 	}
-	attrs := []attribute.KeyValue{
-		attribute.String("entry_api", r.entry.api),
-		attribute.String("entry_host", r.entry.host),
-		attribute.String("dst_api", r.call.dstAPI),
-		attribute.String("dst_key", r.call.dstKey),
-		attribute.String("server_address", r.call.serverAddr),
-		attribute.String("parented", parented),
-		attribute.String("join", r.join),
+	labels := apiDepPairLabels{
+		entryAPI: r.entry.api, entryHost: r.entry.host,
+		dstAPI: r.call.dstAPI, dstKey: r.call.dstKey, serverAddr: r.call.serverAddr,
+		parented: parented, join: r.join,
+		serverWorkload: r.call.server.workload, serverZone: r.call.server.zone,
 	}
-	if cluster != "" {
-		attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
+	a.mu.Lock()
+	instance := a.instance
+	if _, known := a.pairs[key]; !known {
+		if len(a.pairs) >= apiDepMaxPairs {
+			a.mu.Unlock()
+			a.countOverflow(instance)
+			return
+		}
+		a.pairs[key] = struct{}{}
 	}
-	attrs = a.appendIdentity(attrs, instance)
-	attrs = appendLocal(attrs, local)
-	attrs = appendIfSet(attrs, "server_workload", r.call.server.workload)
-	attrs = appendIfSet(attrs, "server_zone", r.call.server.zone)
-	a.counter.Add(a.ctx, 1, instrument.WithAttributeSet(attribute.NewSet(attrs...)))
+	cached, built := a.pairSet[labels]
+	if !built || !cached.builtFor(cluster, instance, local) {
+		attrs := []attribute.KeyValue{
+			attribute.String("entry_api", labels.entryAPI),
+			attribute.String("entry_host", labels.entryHost),
+			attribute.String("dst_api", labels.dstAPI),
+			attribute.String("dst_key", labels.dstKey),
+			attribute.String("server_address", labels.serverAddr),
+			attribute.String("parented", labels.parented),
+			attribute.String("join", labels.join),
+		}
+		if cluster != "" {
+			attrs = append(attrs, attribute.String(string(attr.K8sClusterName.OTEL()), cluster))
+		}
+		attrs = a.appendIdentity(attrs, instance)
+		attrs = appendLocal(attrs, local)
+		attrs = appendIfSet(attrs, "server_workload", labels.serverWorkload)
+		attrs = appendIfSet(attrs, "server_zone", labels.serverZone)
+		cached = newAPIDepSet(attrs, cluster, instance, local)
+		if built || len(a.pairSet) < apiDepMaxPairSets {
+			a.pairSet[labels] = cached
+		}
+	}
+	a.mu.Unlock()
+	a.counter.Add(a.ctx, 1, instrument.WithAttributeSet(cached.set))
 }
