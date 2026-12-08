@@ -172,27 +172,36 @@ func GroupSpansWithOptions(ctx context.Context, spans []request.Span, traceAttrs
 			continue
 		}
 
-		selectedAttrs := traceAttributesSelectorInternal(span, traceAttrs, redactSet, opts.SanitizeDBQueryText, replacement)
-		samplerAttrs, responseErrorSelected := removeGenAIResponseErrorControl(selectedAttrs)
-
-		spanSampler := func() trace.Sampler {
-			if span.Service.Sampler != nil {
-				return span.Service.Sampler
-			}
-
-			return sampler
+		spanSampler := sampler
+		if span.Service.Sampler != nil {
+			spanSampler = span.Service.Sampler
 		}
 
-		sr := spanSampler().ShouldSample(trace.SamplingParameters{
+		// A sampler that never reads the span's name or attributes decides first,
+		// so the attributes are built only for the spans it keeps.
+		var selectedAttrs, samplerAttrs []attribute.KeyValue
+		var responseErrorSelected bool
+		attributeFree := ignoresSpanAttributes(spanSampler)
+		params := trace.SamplingParameters{
 			ParentContext: samplingParentContext(ctx, span),
-			Name:          span.TraceName(),
 			TraceID:       span.TraceID,
 			Kind:          spanKind(span),
-			Attributes:    samplerAttrs,
-		})
+		}
+		if !attributeFree {
+			selectedAttrs = traceAttributesSelectorInternal(span, traceAttrs, redactSet, opts.SanitizeDBQueryText, replacement)
+			samplerAttrs, responseErrorSelected = removeGenAIResponseErrorControl(selectedAttrs)
+			params.Name = span.TraceName()
+			params.Attributes = samplerAttrs
+		}
+
+		sr := spanSampler.ShouldSample(params)
 
 		if sr.Decision == trace.Drop {
 			continue
+		}
+		if attributeFree {
+			selectedAttrs = traceAttributesSelectorInternal(span, traceAttrs, redactSet, opts.SanitizeDBQueryText, replacement)
+			samplerAttrs, responseErrorSelected = removeGenAIResponseErrorControl(selectedAttrs)
 		}
 
 		group, ok := spanGroups[span.Service.UID]
@@ -216,6 +225,13 @@ func GroupSpansWithOptions(ctx context.Context, spans []request.Span, traceAttrs
 	}
 
 	return spanGroups
+}
+
+// ignoresSpanAttributes says whether a sampler decides without the span's name and
+// attributes, as the samplers built from the sampler configuration do.
+func ignoresSpanAttributes(s trace.Sampler) bool {
+	ignorer, ok := s.(interface{ IgnoresSpanAttributes() bool })
+	return ok && ignorer.IgnoresSpanAttributes()
 }
 
 // samplingParentContext gives parent-based samplers the parent's decision. eBPF

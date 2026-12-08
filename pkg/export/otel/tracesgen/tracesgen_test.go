@@ -6,6 +6,7 @@ package tracesgen
 import (
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -988,6 +989,61 @@ func TestGroupSpansSamplingFollowsParentDecision(t *testing.T) {
 			}
 		})
 	}
+}
+
+// attributeFreeTestSampler marks an SDK sampler as never reading span attributes,
+// as the samplers built from the sampler configuration are marked.
+type attributeFreeTestSampler struct{ sdktrace.Sampler }
+
+func (attributeFreeTestSampler) IgnoresSpanAttributes() bool { return true }
+
+func TestGroupSpans_AttributeFreeSamplerKeepsTheSameSpans(t *testing.T) {
+	var spans []request.Span
+	for i := range 64 {
+		// the ratio samplers read trace id bytes 8-15: byte 8 spreads the spans over the range
+		span := request.Span{
+			Type:       request.EventTypeHTTP,
+			Method:     "GET",
+			Path:       "/items/" + strconv.Itoa(i),
+			Route:      "/items/{id}",
+			TraceID:    trace2.TraceID{byte(i), 2, 3, 4, 5, 6, 7, 8, byte(i * 4), 10, 11, 12, 13, 14, 15, byte(255 - i)},
+			SpanID:     trace2.SpanID{8, 7, 6, 5, 4, 3, 2, byte(i)},
+			TraceFlags: uint8(i % 2),
+		}
+		if i%3 == 0 {
+			span.ParentSpanID = trace2.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i)}
+		}
+		spans = append(spans, span)
+	}
+	selection := instrumentations.NewInstrumentationSelection(
+		[]instrumentations.Instrumentation{instrumentations.InstrumentationALL},
+	)
+	count := func(groups map[svc.UID][]TraceSpanAndAttributes) int {
+		n := 0
+		for _, g := range groups {
+			n += len(g)
+		}
+		return n
+	}
+
+	for name, sampler := range map[string]sdktrace.Sampler{
+		"always on":               sdktrace.AlwaysSample(),
+		"always off":              sdktrace.NeverSample(),
+		"trace id ratio":          sdktrace.TraceIDRatioBased(0.5),
+		"parent based, id ratio":  sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.5)),
+		"parent based, always on": sdktrace.ParentBased(sdktrace.AlwaysSample()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := GroupSpans(t.Context(), slices.Clone(spans), map[attr.Name]struct{}{}, sampler, selection)
+			got := GroupSpans(t.Context(), slices.Clone(spans), map[attr.Name]struct{}{}, attributeFreeTestSampler{sampler}, selection)
+			assert.Equal(t, want, got, "sampling before building attributes must keep the same spans and attributes")
+		})
+	}
+
+	ratio := GroupSpans(t.Context(), slices.Clone(spans), map[attr.Name]struct{}{},
+		attributeFreeTestSampler{sdktrace.TraceIDRatioBased(0.5)}, selection)
+	assert.Positive(t, count(ratio))
+	assert.Less(t, count(ratio), len(spans))
 }
 
 type recordingSampler struct {

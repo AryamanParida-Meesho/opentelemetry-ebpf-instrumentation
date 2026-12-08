@@ -29,7 +29,25 @@ type SamplerConfig struct {
 	Arg  string      `yaml:"arg" env:"OTEL_TRACES_SAMPLER_ARG"`
 }
 
+// Implementation returns the configured SDK sampler. Every sampler it builds
+// decides from the trace ID and the parent's sampling decision alone, and says so
+// through IgnoresSpanAttributes, so a span can be sampled before its attributes
+// are built.
 func (s *SamplerConfig) Implementation() trace.Sampler {
+	return attributeFreeSampler{Sampler: s.sdkSampler()}
+}
+
+// attributeFreeSampler marks an SDK sampler that never reads the span's name or
+// attributes: AlwaysSample, NeverSample, TraceIDRatioBased and ParentBased of them.
+type attributeFreeSampler struct {
+	trace.Sampler
+}
+
+// IgnoresSpanAttributes reports that the sampler's decision does not depend on the
+// span's name or attributes.
+func (attributeFreeSampler) IgnoresSpanAttributes() bool { return true }
+
+func (s *SamplerConfig) sdkSampler() trace.Sampler {
 	defaultSampler := func() trace.Sampler {
 		return trace.ParentBased(trace.AlwaysSample())
 	}

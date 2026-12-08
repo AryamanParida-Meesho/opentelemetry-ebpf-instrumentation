@@ -50,7 +50,12 @@ func TestSamplerImplementation(t *testing.T) {
 		out: trace.ParentBased(trace.AlwaysSample()),
 	}} {
 		t.Run(string(tc.in.Name)+"/"+tc.in.Arg, func(t *testing.T) {
-			assert.Equal(t, tc.out, tc.in.Implementation())
+			impl := tc.in.Implementation()
+			assert.Equal(t, attributeFreeSampler{Sampler: tc.out}, impl)
+			assert.Equal(t, tc.out.Description(), impl.Description())
+			ignorer, ok := impl.(interface{ IgnoresSpanAttributes() bool })
+			assert.True(t, ok && ignorer.IgnoresSpanAttributes(),
+				"configured samplers must say they never read span attributes")
 		})
 	}
 }
