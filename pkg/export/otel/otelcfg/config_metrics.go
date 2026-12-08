@@ -100,6 +100,11 @@ type MetricsConfig struct {
 	// you should add `deployment.environment`.
 	ExtraSpanResourceLabels []string `yaml:"extra_span_resource_attributes" env:"OTEL_EBPF_EXTRA_SPAN_RESOURCE_ATTRIBUTES" envSeparator:","`
 
+	// SpanMetricsCallsOnly records the span metrics calls counter and leaves out the span
+	// metrics duration histogram. It suits deployments that read request rates from span
+	// metrics and no latencies, and saves the per-request cost of the histogram.
+	SpanMetricsCallsOnly bool `yaml:"span_metrics_calls_only" env:"OTEL_EBPF_SPAN_METRICS_CALLS_ONLY"`
+
 	// ExemplarFilter is set from Config v2 meter_provider.exemplar_filter. When empty, the
 	// OTEL_METRICS_EXEMPLAR_FILTER environment variable applies.
 	ExemplarFilter string `yaml:"-" env:"-"`

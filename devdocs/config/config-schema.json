@@ -2101,6 +2101,12 @@
           "default": 256,
           "x-env-var": "OTEL_EBPF_METRICS_REPORT_CACHE_LEN"
         },
+        "span_metrics_calls_only": {
+          "type": "boolean",
+          "description": "Records the span metrics calls counter and leaves out the span metrics duration histogram.",
+          "default": false,
+          "x-env-var": "OTEL_EBPF_SPAN_METRICS_CALLS_ONLY"
+        },
         "ttl": {
           "type": "string",
           "pattern": "^[0-9]+(ms|s|m)$",

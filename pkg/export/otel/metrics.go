@@ -1508,8 +1508,12 @@ func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
 		}
 
 		if span.Service.Features.SpanMetrics() {
-			sml, attrs := r.spanMetricsLatency.ForRecord(span, extraAttrs...)
-			sml.Record(ctx, duration, instrument.WithAttributeSet(attrs))
+			// With span_metrics_calls_only the reader asked for request rates alone,
+			// so the calls counter is recorded without its duration histogram.
+			if !mr.cfg.SpanMetricsCallsOnly {
+				sml, attrs := r.spanMetricsLatency.ForRecord(span, extraAttrs...)
+				sml.Record(ctx, duration, instrument.WithAttributeSet(attrs))
+			}
 
 			smct, attrs := r.spanMetricsCallsTotal.ForRecord(span, extraAttrs...)
 			smct.Add(ctx, 1, instrument.WithAttributeSet(attrs))

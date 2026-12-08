@@ -1683,6 +1683,80 @@ func TestSpanMetrics_EmittedAttributes(t *testing.T) {
 	}
 }
 
+func TestSpanMetrics_CallsOnly(t *testing.T) {
+	defer otelcfg.RestoreEnvAfterExecution()()
+
+	ctx := t.Context()
+	metricRecords := make(chan collector.MetricRecord, 100)
+
+	now := syncedClock{now: time.Now()}
+	timeNow = now.Now
+
+	metrics := msg.NewQueue[[]request.Span](msg.ChannelBufferLen(20))
+	processEvents := msg.NewQueue[exec.ProcessEvent](msg.ChannelBufferLen(20))
+	mcfg := &otelcfg.MetricsConfig{
+		Interval:             50 * time.Millisecond,
+		MetricsProtocol:      otelcfg.ProtocolHTTPProtobuf,
+		TTL:                  30 * time.Minute,
+		ReportersCacheLen:    100,
+		Instrumentations:     []instrumentations.Instrumentation{instrumentations.InstrumentationHTTP},
+		MetricsExport:        testMetricsConsumer(metricRecords),
+		SpanMetricsCallsOnly: true,
+	}
+
+	reporter, err := newMetricsReporter(
+		ctx,
+		&global.ContextInfo{
+			OTELMetricsExporter: &otelcfg.MetricsExporterInstancer{Cfg: mcfg},
+			NodeMeta:            metadata.NodeMeta{HostID: "the-host"},
+		},
+		mcfg,
+		&perapp.GlobalMetricsConfig{Features: export.FeatureSpanOTel},
+		&attributes.SelectorConfig{},
+		request.UnresolvedNames{},
+		metrics,
+		processEvents,
+	)
+	require.NoError(t, err)
+
+	go reporter.reportMetrics(ctx)
+
+	for range 3 {
+		metrics.Send([]request.Span{{
+			Service: svc.Attrs{
+				Features: export.FeatureSpanOTel,
+				UID:      svc.UID{Name: "the-service", Namespace: "the-namespace", Instance: "the-instance"},
+			},
+			Type:         request.EventTypeHTTPClient,
+			Method:       "GET",
+			Route:        "/v1/traces",
+			RequestStart: 100,
+			End:          200,
+		}})
+	}
+
+	// Every export carries all the reporter's metrics, so reading a few exports that
+	// hold the calls counter is enough to see a duration histogram if one exists.
+	seen := map[string]collector.MetricRecord{}
+	deadline := time.After(timeout)
+	for exportsWithCalls := 0; exportsWithCalls < 3; {
+		select {
+		case record := <-metricRecords:
+			seen[record.Name] = record
+			if record.Name == reporter.spanMetricsCallsName() {
+				exportsWithCalls++
+			}
+		case <-deadline:
+			require.Failf(t, "timeout while waiting for metric records", "seen: %v", slices.Collect(maps.Keys(seen)))
+		}
+	}
+
+	calls := seen[reporter.spanMetricsCallsName()]
+	assert.InDelta(t, 3, calls.FloatVal+float64(calls.IntVal), 0.01, "the calls counter must count every span")
+	assert.NotContains(t, seen, reporter.spanMetricsLatencyName(),
+		"the span metrics duration histogram must be left out with span_metrics_calls_only")
+}
+
 func TestSpanMetricsNames(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
