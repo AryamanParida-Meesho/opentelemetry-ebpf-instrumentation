@@ -1500,7 +1500,9 @@ func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
 	// duration is withheld.
 	if measured && otelSpanMetricsAccepted(span) {
 		var extraAttrs []attribute.KeyValue
-
+		if len(mr.spanExtraAttrs) > 0 {
+			extraAttrs = make([]attribute.KeyValue, 0, len(mr.spanExtraAttrs))
+		}
 		for _, l := range mr.spanExtraAttrs {
 			if v, ok := span.Service.Metadata[l]; ok {
 				extraAttrs = append(extraAttrs, l.OTEL().String(v))
