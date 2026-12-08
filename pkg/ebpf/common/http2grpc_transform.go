@@ -130,7 +130,9 @@ type h2ResponseMeta struct {
 }
 
 type pendingH2Event struct {
-	event    BPFHTTP2Info
+	// event is read in place from its ring buffer record: valid while the
+	// record is being read, which is as long as a pendingH2Event lives
+	event    *BPFHTTP2Info
 	response h2ResponseMeta
 	// capture is the request header capture to decode; nil decodes event.Data
 	capture []byte
@@ -798,7 +800,7 @@ func http2EventToSpan(parseContext *EBPFParseContext, pending *pendingH2Event) (
 
 //nolint:cyclop
 func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Event) (request.Span, wireTraceContext, bool, error) {
-	event := &pending.event
+	event := pending.event
 	var tp wireTraceContext
 	capture := pending.capture
 	if capture == nil {
@@ -1065,7 +1067,7 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	switch flags {
 	case EventTypeKHTTP2RequestHeaders:
 		stream.requestSeen = true
-		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: *event, capture: capture})
+		span, tp, ignore, err := http2EventToSpanWithTP(parseContext, &pendingH2Event{event: event, capture: capture})
 		h2c.noteRequestAuthority(span.RequestAuthority, truncated)
 		if truncated {
 			markH2RequestCut(h2c, event)
@@ -1151,7 +1153,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	markH2DecodersUnreliable(h2c, event, false)
 	if event.StreamId == 0 {
 		return http2EventToSpan(parseContext, &pendingH2Event{
-			event:    *event,
+			event:    event,
 			response: readResponseMeta(parseContext, connID, event, 0),
 		})
 	}
@@ -1185,7 +1187,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 			err    error
 		}
 		r := decodeOutOfOrder(h2c, func() result {
-			span, ignore, err := http2EventToSpan(parseContext, &pendingH2Event{event: *event, response: response})
+			span, ignore, err := http2EventToSpan(parseContext, &pendingH2Event{event: event, response: response})
 			return result{span, ignore, err}
 		})
 		return r.span, r.ignore, r.err
