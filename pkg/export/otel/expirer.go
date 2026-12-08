@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -83,22 +84,51 @@ func (ex *Expirer[Record, Metric, ValType]) ForRecord(r Record, extraAttrs ...at
 		ex.removeOutdated(ex.ctx)
 		ex.lastExpiration = now
 	}
-	keyVals, attrValues := ex.recordAttributes(r, extraAttrs...)
-	// The attribute set is built (sorted and hashed) only the first time a label
-	// combination is seen; every later record reuses the stored set.
-	return ex.metric, ex.entries.GetOrCreate(attrValues, func() attribute.Set {
-		ex.log.Debug("storing new metric label set", "labelValues", attrValues)
+	// The label key is built in a reused buffer, and the attribute set is built
+	// (sorted and hashed) only the first time a label combination is seen: a
+	// record whose labels were seen before allocates nothing here.
+	buf := recordKeyBufs.Get().(*[]byte)
+	key := ex.appendRecordKey((*buf)[:0], r, extraAttrs)
+	set := ex.entries.GetOrCreateKey(key, func() attribute.Set {
+		keyVals := ex.recordAttributes(r, extraAttrs...)
+		ex.log.Debug("storing new metric label set", "labels", keyVals)
 		return attribute.NewSet(keyVals...)
 	})
+	*buf = key
+	recordKeyBufs.Put(buf)
+	return ex.metric, set
 }
 
-// recordAttributes returns the record's attributes and the cache key that
-// identifies them. Getters omit attributes they have no value for, so the key
-// carries each attribute's name next to its value: otherwise two records that
-// omit different attributes could share a key.
-func (ex *Expirer[Record, Metric, ValType]) recordAttributes(m Record, extraAttrs ...attribute.KeyValue) ([]attribute.KeyValue, []string) {
+// recordKeyBufs holds the buffers ForRecord builds label keys in.
+var recordKeyBufs = sync.Pool{New: func() any {
+	buf := make([]byte, 0, 512)
+	return &buf
+}}
+
+// appendRecordKey appends the key that identifies the record's attributes to dst.
+// Getters omit attributes they have no value for, so the key carries each
+// attribute's name next to its value: otherwise two records that omit different
+// attributes could share a key.
+func (ex *Expirer[Record, Metric, ValType]) appendRecordKey(dst []byte, m Record, extraAttrs []attribute.KeyValue) []byte {
+	for _, attr := range ex.attrs {
+		kv := sanitizeKeyValue(attr.Get(m))
+		if !kv.Valid() {
+			continue
+		}
+		dst = expire.AppendLabelsKey(dst, string(kv.Key))
+		dst = expire.AppendLabelsKey(dst, kv.Value.Emit())
+	}
+	for i := range extraAttrs {
+		kv := sanitizeKeyValue(extraAttrs[i])
+		dst = expire.AppendLabelsKey(dst, string(kv.Key))
+		dst = expire.AppendLabelsKey(dst, kv.Value.Emit())
+	}
+	return dst
+}
+
+// recordAttributes returns the record's attributes, as appendRecordKey keys them.
+func (ex *Expirer[Record, Metric, ValType]) recordAttributes(m Record, extraAttrs ...attribute.KeyValue) []attribute.KeyValue {
 	keyVals := make([]attribute.KeyValue, 0, len(ex.attrs)+len(extraAttrs))
-	key := make([]string, 0, 2*(len(ex.attrs)+len(extraAttrs)))
 
 	for _, attr := range ex.attrs {
 		kv := sanitizeKeyValue(attr.Get(m))
@@ -106,15 +136,12 @@ func (ex *Expirer[Record, Metric, ValType]) recordAttributes(m Record, extraAttr
 			continue
 		}
 		keyVals = append(keyVals, kv)
-		key = append(key, string(kv.Key), kv.Value.Emit())
 	}
 	for i := range extraAttrs {
-		kv := sanitizeKeyValue(extraAttrs[i])
-		keyVals = append(keyVals, kv)
-		key = append(key, string(kv.Key), kv.Value.Emit())
+		keyVals = append(keyVals, sanitizeKeyValue(extraAttrs[i]))
 	}
 
-	return keyVals, key
+	return keyVals
 }
 
 func sanitizeKeyValue(kv attribute.KeyValue) attribute.KeyValue {

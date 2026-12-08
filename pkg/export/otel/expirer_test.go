@@ -587,3 +587,31 @@ func TestExpirer_ForRecordKeepsOmittedAttributesApart(t *testing.T) {
 	assert.True(t, namespace.HasValue("db.namespace"))
 	assert.False(t, namespace.HasValue("db.collection.name"))
 }
+
+func TestExpirer_ForRecordReusesLabelSets(t *testing.T) {
+	field := func(key string) attributes.Field[map[string]string, attribute.KeyValue] {
+		return attributes.Field[map[string]string, attribute.KeyValue]{
+			ExposedName: key,
+			Get:         func(r map[string]string) attribute.KeyValue { return attribute.String(key, r[key]) },
+		}
+	}
+	exp := NewExpirer[map[string]string, noopRemovable, float64](
+		t.Context(), noopRemovable{},
+		[]attributes.Field[map[string]string, attribute.KeyValue]{field("service.name"), field("span.name")},
+		time.Now, time.Minute)
+
+	record := map[string]string{"service.name": "checkout", "span.name": "GET /cart"}
+	extra := attribute.String("k8s.namespace.name", "shop")
+	_, first := exp.ForRecord(record, extra)
+	_, again := exp.ForRecord(record, extra)
+	assert.True(t, first.Equals(&again))
+	assert.Equal(t, 3, again.Len())
+
+	_, other := exp.ForRecord(map[string]string{"service.name": "checkout", "span.name": "GET /orders"}, extra)
+	assert.False(t, first.Equals(&other))
+
+	allocs := testing.AllocsPerRun(100, func() {
+		exp.ForRecord(record, extra)
+	})
+	assert.Zero(t, allocs, "a label combination seen before must not allocate")
+}

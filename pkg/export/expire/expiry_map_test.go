@@ -94,3 +94,27 @@ func TestExpiryMap_DistinctLabelsWithColons(t *testing.T) {
 	assert.Equal(t, "second", second)
 	assert.Len(t, em.All(), 2)
 }
+
+func TestExpiryMap_GetOrCreateKeySharesEntriesWithLabels(t *testing.T) {
+	em := NewExpiryMap[string](time.Now, time.Minute)
+	em.GetOrCreate([]string{"checkout:blue", "prod"}, func() string { return "by labels" })
+
+	var key []byte
+	key = AppendLabelsKey(key, "checkout:blue")
+	key = AppendLabelsKey(key, "prod")
+	assert.Equal(t, LabelsKey([]string{"checkout:blue", "prod"}), string(key))
+	assert.Equal(t, "by labels", em.GetOrCreateKey(key, func() string { return "by key" }))
+
+	key = AppendLabelsKey(key[:0], "checkout")
+	key = AppendLabelsKey(key, "blue:prod")
+	assert.Equal(t, "by key", em.GetOrCreateKey(key, func() string { return "by key" }))
+	key[0] = 'x' // the stored key must not alias the caller's buffer
+	value, ok := em.Delete([]string{"checkout", "blue:prod"})
+	assert.True(t, ok)
+	assert.Equal(t, "by key", value)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		em.GetOrCreateKey(AppendLabelsKey(AppendLabelsKey(key[:0], "checkout:blue"), "prod"), func() string { return "" })
+	})
+	assert.Zero(t, allocs, "finding an existing entry must not allocate")
+}
