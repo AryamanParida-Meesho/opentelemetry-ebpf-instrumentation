@@ -552,21 +552,18 @@ func applyKubeMetadata(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMet
 	// (related issue: https://github.com/grafana/k8s-monitoring-helm/issues/942)
 	s.UID.Instance = meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName
 
-	k8sMeta := map[attr.Name]string{
-		attr.K8sNamespaceName: meta.Meta.Namespace,
-		attr.K8sPodName:       meta.Meta.Name,
-		attr.K8sContainerName: containerName,
-		attr.K8sNodeName:      meta.Meta.Pod.NodeName,
-		attr.K8sPodUID:        meta.Meta.Pod.Uid,
-		attr.K8sPodStartTime:  meta.Meta.Pod.StartTimeStr,
-		attr.K8sClusterName:   clusterName,
-	}
-
-	m := make(map[attr.Name]string)
+	// sized for the pod and owner entries below, so it is built without growing
+	m := make(map[attr.Name]string, len(s.Metadata)+len(meta.OTELResourceMeta)+12)
 	if s.Metadata != nil {
 		maps.Copy(m, s.Metadata)
 	}
-	maps.Copy(m, k8sMeta)
+	m[attr.K8sNamespaceName] = meta.Meta.Namespace
+	m[attr.K8sPodName] = meta.Meta.Name
+	m[attr.K8sContainerName] = containerName
+	m[attr.K8sNodeName] = meta.Meta.Pod.NodeName
+	m[attr.K8sPodUID] = meta.Meta.Pod.Uid
+	m[attr.K8sPodStartTime] = meta.Meta.Pod.StartTimeStr
+	m[attr.K8sClusterName] = clusterName
 
 	// ownerKind could be also "Pod", but we won't insert it as "owner" label to avoid
 	// growing cardinality
