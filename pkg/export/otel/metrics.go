@@ -85,6 +85,10 @@ type MetricsReporter struct {
 	targetMetrics    map[svc.UID]*TargetMetrics
 	attrGetters      attributes.NamedGetters[*request.Span, attribute.KeyValue]
 	spanExtraAttrs   []attr.Name
+	// spanExtraAttrsBuf holds a span's extra attributes while it is recorded.
+	// Spans are recorded one at a time, from the reporter's loop, and the
+	// expirers copy what they keep, so one buffer serves every span.
+	spanExtraAttrsBuf []attribute.KeyValue
 
 	// user-selected fields for each of the reported metrics
 	attrHTTPDuration              []attributes.Field[*request.Span, attribute.KeyValue]
@@ -1499,15 +1503,13 @@ func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
 	// together, so feeding one alone makes the pair disagree. Both stay out when the
 	// duration is withheld.
 	if measured && otelSpanMetricsAccepted(span) {
-		var extraAttrs []attribute.KeyValue
-		if len(mr.spanExtraAttrs) > 0 {
-			extraAttrs = make([]attribute.KeyValue, 0, len(mr.spanExtraAttrs))
-		}
+		extraAttrs := mr.spanExtraAttrsBuf[:0]
 		for _, l := range mr.spanExtraAttrs {
 			if v, ok := span.Service.Metadata[l]; ok {
 				extraAttrs = append(extraAttrs, l.OTEL().String(v))
 			}
 		}
+		mr.spanExtraAttrsBuf = extraAttrs
 
 		if span.Service.Features.SpanMetrics() {
 			// With span_metrics_calls_only the reader asked for request rates alone,
