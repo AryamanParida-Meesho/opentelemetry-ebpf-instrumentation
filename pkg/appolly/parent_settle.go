@@ -108,8 +108,13 @@ func (s *parentSettler) run(in <-chan []request.Span) swarm.RunFunc {
 	}
 }
 
+// process settles a batch in place and forwards it; a held span leaves a gap
+// that the spans after it close up. Children released by a parent in the batch
+// need room of their own, so from the first release on the batch is built in a
+// new slice.
 func (s *parentSettler) process(ctx context.Context, spans []request.Span) {
-	out := make([]request.Span, 0, len(spans))
+	kept := 0 // spans[:kept] are settled, while out is nil
+	var out []request.Span
 
 	for i := range spans {
 		span := &spans[i]
@@ -117,22 +122,38 @@ func (s *parentSettler) process(ctx context.Context, spans []request.Span) {
 		// every span is a potential parent for children that arrived first
 		key := spanKey{traceID: span.TraceID, spanID: span.SpanID}
 		s.ends.Add(key, span.End)
-		out = append(out, s.release(key, span.End)...)
+		if released := s.release(key, span.End); len(released) > 0 {
+			if out == nil {
+				out = make([]request.Span, 0, len(spans)+len(released))
+				out = append(out, spans[:kept]...)
+			}
+			out = append(out, released...)
+		}
 
-		if !span.ParentConditional || !span.ParentSpanID.IsValid() {
+		if span.ParentConditional && span.ParentSpanID.IsValid() {
+			parent := spanKey{traceID: span.TraceID, spanID: span.ParentSpanID}
+			end, ok := s.ends.Get(parent)
+			if !ok {
+				s.hold(ctx, parent, *span)
+				continue
+			}
+			settle(span, end)
+		}
+
+		switch {
+		case out != nil:
 			out = append(out, *span)
-			continue
+		case kept != i:
+			spans[kept] = *span
+			kept++
+		default:
+			kept++
 		}
-
-		parent := spanKey{traceID: span.TraceID, spanID: span.ParentSpanID}
-		if end, ok := s.ends.Get(parent); ok {
-			out = append(out, settle(*span, end))
-			continue
-		}
-
-		s.hold(ctx, parent, *span)
 	}
 
+	if out == nil {
+		out = spans[:kept]
+	}
 	if len(out) > 0 {
 		s.output.SendCtx(ctx, out)
 	}
@@ -140,20 +161,16 @@ func (s *parentSettler) process(ctx context.Context, spans []request.Span) {
 
 // settle keeps the parent link only when the child started while the parent
 // was still running
-func settle(span request.Span, parentEnd int64) request.Span {
-	if span.Start < parentEnd {
-		return span
+func settle(span *request.Span, parentEnd int64) {
+	if span.Start >= parentEnd {
+		detachParent(span)
 	}
-
-	return detachParent(span)
 }
 
 // detachParent removes a stale parent without changing the trace identity that
 // the span may already have propagated to downstream services.
-func detachParent(span request.Span) request.Span {
+func detachParent(span *request.Span) {
 	span.ParentSpanID = [8]byte{}
-
-	return span
 }
 
 func (s *parentSettler) hold(ctx context.Context, parent spanKey, span request.Span) {
@@ -179,7 +196,8 @@ func (s *parentSettler) release(parent spanKey, parentEnd int64) []request.Span 
 		if !ok {
 			continue
 		}
-		out = append(out, settle(held.span, parentEnd))
+		settle(&held.span, parentEnd)
+		out = append(out, held.span)
 	}
 
 	return out
@@ -227,7 +245,8 @@ func (s *parentSettler) removeHeld(el *list.Element) request.Span {
 		delete(s.held, parent)
 	}
 
-	return detachParent(held.span)
+	detachParent(&held.span)
+	return held.span
 }
 
 // flush settles everything still held as unproven so no span is lost

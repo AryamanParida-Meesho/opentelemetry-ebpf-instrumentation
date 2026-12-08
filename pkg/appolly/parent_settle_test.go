@@ -226,3 +226,70 @@ func TestSettleHeldOverflowSettlesOldest(t *testing.T) {
 	assert.Len(t, got, 10, "overflow must settle the oldest, not grow unbounded")
 	assert.LessOrEqual(t, s.order.Len(), maxHeldSpans)
 }
+
+// plain is an unconditionally parented span of the test trace
+func plain(id byte, end int64) request.Span {
+	return request.Span{TraceID: testTrace, SpanID: [8]byte{id, 9}, Start: 10, End: end}
+}
+
+func receive(t *testing.T, out <-chan []request.Span) []request.Span {
+	t.Helper()
+
+	select {
+	case batch := <-out:
+		return batch
+	case <-time.After(time.Second):
+		require.FailNow(t, "no batch forwarded")
+		return nil
+	}
+}
+
+func TestSettleForwardsTheBatchItWasGiven(t *testing.T) {
+	s, out := testSettler(t, time.Minute)
+
+	in := []request.Span{plain(1, 100), plain(2, 100)}
+	s.process(context.Background(), in)
+
+	got := receive(t, out)
+	require.Len(t, got, 2)
+	assert.Same(t, &in[0], &got[0], "nothing to settle, nothing copied")
+	assert.Equal(t, [8]byte{2, 9}, [8]byte(got[1].SpanID))
+}
+
+func TestSettleBatchKeepsOrderAroundHeldAndReleasedSpans(t *testing.T) {
+	s, out := testSettler(t, time.Minute)
+	ctx := context.Background()
+
+	s.process(ctx, []request.Span{serverSpan(50)})
+	receive(t, out)
+
+	// held waits for a parent not seen yet; late is detached from the parent
+	// that ended at 50
+	held := conditionalChild(100)
+	held.SpanID, held.ParentSpanID = [8]byte{3, 9}, [8]byte{7, 9}
+	late := conditionalChild(100)
+	in := []request.Span{plain(1, 100), held, plain(2, 100), late}
+	s.process(ctx, in)
+
+	got := receive(t, out)
+	require.Len(t, got, 3)
+	assert.Same(t, &in[0], &got[0], "settled in the batch it came in")
+	assert.Equal(t, [8]byte{1, 9}, [8]byte(got[0].SpanID))
+	assert.Equal(t, [8]byte{2, 9}, [8]byte(got[1].SpanID))
+	assert.Equal(t, childSpan, [8]byte(got[2].SpanID))
+	assert.False(t, got[2].ParentSpanID.IsValid())
+
+	// held's parent arrives mid-batch, still running when held started: held
+	// goes out just before it, with its link
+	in = []request.Span{plain(4, 100), plain(7, 1000), plain(5, 100)}
+	s.process(ctx, in)
+
+	got = receive(t, out)
+	require.Len(t, got, 4)
+	assert.Equal(t, [8]byte{4, 9}, [8]byte(got[0].SpanID))
+	assert.Equal(t, [8]byte{3, 9}, [8]byte(got[1].SpanID))
+	assert.Equal(t, [8]byte{7, 9}, [8]byte(got[1].ParentSpanID))
+	assert.Equal(t, [8]byte{7, 9}, [8]byte(got[2].SpanID))
+	assert.Equal(t, [8]byte{5, 9}, [8]byte(got[3].SpanID))
+	assert.Zero(t, s.order.Len())
+}
