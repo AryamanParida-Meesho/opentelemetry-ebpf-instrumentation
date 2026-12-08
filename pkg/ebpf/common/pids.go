@@ -296,12 +296,13 @@ func (pf *PIDsFilter) normalizeTraceContext(span *request.Span) {
 	}
 }
 
+// Filter keeps the spans of tracked processes, in their order, in the input's own
+// backing array: callers hand over a batch they don't read again, so no batch is
+// copied.
 func (pf *PIDsFilter) Filter(inputSpans []request.Span) []request.Span {
 	pf.mux.RLock()
 	defer pf.mux.RUnlock()
-	// todo: adaptive presizing as a function of the historical percentage
-	// of filtered spans
-	outputSpans := make([]request.Span, 0, len(inputSpans))
+	outputSpans := inputSpans[:0]
 	for i := range inputSpans {
 		span := &inputSpans[i]
 

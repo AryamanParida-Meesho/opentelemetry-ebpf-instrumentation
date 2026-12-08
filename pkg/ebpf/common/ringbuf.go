@@ -461,7 +461,8 @@ func (rbf *ringBufForwarder[T]) parserLoop(
 			}
 		}
 
-		// filter into a separate slice so parsed keeps its capacity across iterations
+		// the filter keeps spans in parsed's own backing array; kept spans are
+		// copied into the batch below, before parsed is reused
 		kept := parsed
 		if rbf.filter != nil {
 			kept = rbf.filter(parsed)

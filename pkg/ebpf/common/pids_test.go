@@ -5,6 +5,7 @@ package ebpfcommon
 
 import (
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -55,7 +56,25 @@ func TestFilter_SameNS(t *testing.T) {
 		{Pid: request.PidInfo{UserPID: 123, HostPID: 333, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 456, HostPID: 666, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 789, HostPID: 234, Namespace: 33}},
-	}, resetTraceContext(pf.Filter(spanSet)))
+	}, resetTraceContext(pf.Filter(slices.Clone(spanSet))))
+}
+
+func TestFilter_KeepsSpansInPlace(t *testing.T) {
+	readNamespacePIDs = func(pid app.PID) ([]app.PID, error) {
+		return []app.PID{pid}, nil
+	}
+	pf := NewPIDsFilter(&services.DiscoveryConfig{}, slog.With("env", "testing"), &imetrics.NoopReporter{})
+	pf.AllowPID(456, 33, exec.New(exec.Init{}), PIDTypeGo)
+	pf.AllowPID(1000, 44, exec.New(exec.Init{}), PIDTypeGo)
+
+	input := slices.Clone(spanSet)
+	kept := pf.Filter(input)
+	assert.Equal(t, []request.Span{
+		{Pid: request.PidInfo{UserPID: 456, HostPID: 666, Namespace: 33}},
+		{Pid: request.PidInfo{UserPID: 1000, HostPID: 1234, Namespace: 44}},
+	}, resetTraceContext(kept))
+	require.NotEmpty(t, kept)
+	assert.Same(t, &input[0], &kept[0], "kept spans must stay in the input's backing array")
 }
 
 func TestFilter_DifferentNS(t *testing.T) {
@@ -69,7 +88,7 @@ func TestFilter_DifferentNS(t *testing.T) {
 
 	// with the same namespace, it filters by user PID, as it is the PID
 	// that is seen by OBI's process discovery
-	assert.Equal(t, []request.Span{}, resetTraceContext(pf.Filter(spanSet)))
+	assert.Equal(t, []request.Span{}, resetTraceContext(pf.Filter(slices.Clone(spanSet))))
 }
 
 func TestFilter_Block(t *testing.T) {
@@ -112,7 +131,7 @@ func TestFilter_NewNSLater(t *testing.T) {
 		{Pid: request.PidInfo{UserPID: 123, HostPID: 333, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 456, HostPID: 666, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 789, HostPID: 234, Namespace: 33}},
-	}, resetTraceContext(pf.Filter(spanSet)))
+	}, resetTraceContext(pf.Filter(slices.Clone(spanSet))))
 
 	pf.AllowPID(1000, 44, exec.New(exec.Init{}), PIDTypeGo)
 
@@ -121,7 +140,7 @@ func TestFilter_NewNSLater(t *testing.T) {
 		{Pid: request.PidInfo{UserPID: 456, HostPID: 666, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 789, HostPID: 234, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 1000, HostPID: 1234, Namespace: 44}},
-	}, resetTraceContext(pf.Filter(spanSet)))
+	}, resetTraceContext(pf.Filter(slices.Clone(spanSet))))
 
 	pf.BlockPID(456, 33)
 	now += pidRemovalRetention + time.Second
@@ -131,7 +150,7 @@ func TestFilter_NewNSLater(t *testing.T) {
 		{Pid: request.PidInfo{UserPID: 123, HostPID: 333, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 789, HostPID: 234, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 1000, HostPID: 1234, Namespace: 44}},
-	}, resetTraceContext(pf.Filter(spanSet)))
+	}, resetTraceContext(pf.Filter(slices.Clone(spanSet))))
 
 	pf.BlockPID(1000, 44)
 	now += pidRemovalRetention + time.Second
@@ -140,7 +159,7 @@ func TestFilter_NewNSLater(t *testing.T) {
 	assert.Equal(t, []request.Span{
 		{Pid: request.PidInfo{UserPID: 123, HostPID: 333, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 789, HostPID: 234, Namespace: 33}},
-	}, resetTraceContext(pf.Filter(spanSet)))
+	}, resetTraceContext(pf.Filter(slices.Clone(spanSet))))
 }
 
 func TestFilter_ExportsOTelDetection(t *testing.T) {
@@ -391,7 +410,7 @@ func TestFilter_Cleanup(t *testing.T) {
 		{Pid: request.PidInfo{UserPID: 123, HostPID: 333, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 456, HostPID: 666, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 789, HostPID: 234, Namespace: 33}},
-	}, resetTraceContext(pf.Filter(spanSet)))
+	}, resetTraceContext(pf.Filter(slices.Clone(spanSet))))
 
 	// We should be able to filter on the other namespaced pids: 1, 2 and 3
 	anotherSpanSet := []request.Span{
@@ -407,7 +426,7 @@ func TestFilter_Cleanup(t *testing.T) {
 		{Pid: request.PidInfo{UserPID: 1, HostPID: 333, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 2, HostPID: 666, Namespace: 33}},
 		{Pid: request.PidInfo{UserPID: 3, HostPID: 234, Namespace: 33}},
-	}, resetTraceContext(pf.Filter(anotherSpanSet)))
+	}, resetTraceContext(pf.Filter(slices.Clone(anotherSpanSet))))
 
 	// We clean-up the first namespaced pids: 123, 456, 789. This should
 	// also clean up: 1, 2, 3.
