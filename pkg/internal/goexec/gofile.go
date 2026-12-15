@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"runtime/debug"
 	"strings"
 
@@ -85,8 +86,109 @@ func findLibraryVersions(elfFile *elf.File) (moduleVersions, error) {
 	log().Debug("Go version detected", "version", versionString)
 
 	mods := parseModules(modules)
+	if len(mods.versions) == 0 {
+		// A binary that names no dependency (Bazel's rules_go embeds no
+		// module list) still gets grpc-go's version, so the gRPC offsets and
+		// version flags keyed by it apply: grpc-go names its version in its
+		// user agent, which the binary keeps as text.
+		if v := grpcVersionFromUserAgent(elfFile); v != "" {
+			log().Debug("grpc-go version read from its user agent", "version", v)
+			mods.versions[grpcModulePath] = v
+		}
+	}
 	mods.versions["go"] = versionString
 	return mods, nil
+}
+
+const (
+	grpcModulePath = "google.golang.org/grpc"
+	// longest version text read after the user agent prefix
+	grpcVersionMaxLen = 24
+	rodataScanChunk   = 1 << 20
+)
+
+// grpcUserAgentPrefix starts grpc-go's user agent, "grpc-go/" + grpc.Version.
+var grpcUserAgentPrefix = []byte("grpc-go/")
+
+// grpcVersionFromUserAgent returns the grpc-go version ("v1.83.2") named by
+// the user agent string in the binary's read-only data, or "" when there is
+// none or more than one version is named.
+func grpcVersionFromUserAgent(f *elf.File) string {
+	sec := f.Section(".rodata")
+	if sec == nil || sec.Type == elf.SHT_NOBITS {
+		return ""
+	}
+	return grpcVersionIn(sec.Open(), rodataScanChunk)
+}
+
+// grpcVersionIn scans r chunk bytes at a time for "grpc-go/<version>". Go
+// stores string literals back to back with no terminator, so the version is
+// read only as far as its own grammar goes.
+func grpcVersionIn(r io.Reader, chunk int) string {
+	keep := len(grpcUserAgentPrefix) + grpcVersionMaxLen
+	buf := make([]byte, chunk+keep)
+	found, n := "", 0
+	for {
+		read, err := io.ReadFull(r, buf[n:])
+		n += read
+		end := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if err != nil && !end {
+			return ""
+		}
+		window := buf[:n]
+		for i := 0; ; {
+			j := bytes.Index(window[i:], grpcUserAgentPrefix)
+			if j < 0 {
+				break
+			}
+			start := i + j + len(grpcUserAgentPrefix)
+			if !end && len(window)-start < grpcVersionMaxLen {
+				// the version may go on in the next chunk: the carried
+				// tail below holds this match whole
+				break
+			}
+			if v := leadingGRPCVersion(window[start:]); v != "" {
+				if found != "" && found != v {
+					return ""
+				}
+				found = v
+			}
+			i = start
+		}
+		if end {
+			return found
+		}
+		n = copy(buf, window[max(len(window)-keep, 0):])
+	}
+}
+
+// leadingGRPCVersion reads MAJOR.MINOR.PATCH, and grpc-go's only suffix
+// "-dev", at the start of b. A part longer than any grpc-go release uses
+// (major 1 digit, minor 3, patch 2) is likely run on into the next literal,
+// so it is rejected rather than cut.
+func leadingGRPCVersion(b []byte) string {
+	pos := 0
+	digits := func(maxLen int) bool {
+		start := pos
+		for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
+			pos++
+		}
+		return pos > start && pos-start <= maxLen
+	}
+	dot := func() bool {
+		if pos < len(b) && b[pos] == '.' {
+			pos++
+			return true
+		}
+		return false
+	}
+	if !digits(1) || !dot() || !digits(3) || !dot() || !digits(2) {
+		return ""
+	}
+	if bytes.HasPrefix(b[pos:], []byte("-dev")) {
+		pos += len("-dev")
+	}
+	return "v" + string(b[:pos])
 }
 
 // The build info blob left by the linker is identified by
