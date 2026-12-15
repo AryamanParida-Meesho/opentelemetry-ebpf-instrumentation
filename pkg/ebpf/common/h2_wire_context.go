@@ -77,6 +77,10 @@ func wireTraceContextField(hf bhpack.HeaderField, name string) (wireTraceContext
 // not the one the call belongs to. A client span whose thread request shares
 // the wire's trace keeps that request as its parent.
 //
+// A client span that takes the wire's parent goes out as soon as it is parsed:
+// the app named that parent itself, so the span carries no inferred link for
+// SettleConditionalParents to hold it on.
+//
 // A server span keeps its own id, which calls made on its thread inherited, and
 // records the app's id as its alias — the inbound traceparent, or else the
 // traceresponse the app echoed when nothing came in.
@@ -85,6 +89,7 @@ func applyH2WireContext(span *request.Span, tp wireTraceContext, alias trace.Tra
 		if tp.valid() && (!span.ParentSpanID.IsValid() || tp.traceID != span.TraceID) {
 			span.TraceID = tp.traceID
 			span.ParentSpanID = tp.spanID
+			span.ParentConditional = false
 		}
 		return
 	}

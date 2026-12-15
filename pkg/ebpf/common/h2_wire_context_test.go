@@ -127,6 +127,67 @@ func TestH2ClientSpanTakesWireTraceOverOtherRequest(t *testing.T) {
 	assert.Equal(t, w3cTrace(1), span.TraceID)
 }
 
+// A Go client's call goes out on whichever OS thread its goroutine runs on, so
+// the kernel can tie it to an earlier request that thread served, one whose
+// response already went out (a conditional parent). The app's traceparent names
+// the real parent, and the span is ready for export with it at once.
+func TestH2ClientSpanOnWireParentIsReadyAtOnce(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(1))), nil, 78, 1, request.EventTypeHTTPClient, true)
+	ev.Tp.TraceId = w3cTrace(2)
+	ev.Tp.ParentId = [8]uint8{5}
+	ev.ParentStatus = parentStatusConditional
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, ev)
+
+	wire, ok := parseW3CValue(w3c(1))
+	require.True(t, ok)
+	assert.Equal(t, wire.traceID, span.TraceID)
+	assert.Equal(t, wire.spanID, span.ParentSpanID)
+	assert.False(t, span.ParentConditional)
+}
+
+// A call with no parent of its own in the kernel takes the wire's parent the
+// same way, ready at once.
+func TestH2ClientSpanWithoutKernelParentTakesWireParent(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(3))), nil, 78, 1, request.EventTypeGRPCClient, true)
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, ev)
+
+	wire, ok := parseW3CValue(w3c(3))
+	require.True(t, ok)
+	assert.Equal(t, wire.traceID, span.TraceID)
+	assert.Equal(t, wire.spanID, span.ParentSpanID)
+	assert.False(t, span.ParentConditional)
+}
+
+// A conditional parent of the wire's own trace is the request being served or
+// one that just ended: the span keeps it, and SettleConditionalParents decides
+// against that request's end.
+func TestH2ClientSpanKeepsConditionalParentOfSameTrace(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	ev := kernelEvent(enc.frame(t, requestFields(pathA, w3c(4))), nil, 78, 1, request.EventTypeHTTPClient, true)
+	ev.Tp.TraceId = w3cTrace(4)
+	ev.Tp.ParentId = [8]uint8{6}
+	ev.ParentStatus = parentStatusConditional
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, ev)
+
+	assert.Equal(t, w3cTrace(4), span.TraceID)
+	assert.Equal(t, trace.SpanID{6}, span.ParentSpanID)
+	assert.True(t, span.ParentConditional)
+}
+
 // Java -> Java over gRPC: the server span keeps the kernel's id (calls on its
 // thread inherited it) and aliases the inbound traceparent the agent continues.
 func TestH2ServerSpanAliasesInboundTraceparent(t *testing.T) {
