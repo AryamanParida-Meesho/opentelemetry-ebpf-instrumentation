@@ -225,6 +225,9 @@ func TestBPFVerifierWithConstants(t *testing.T) {
 	// connection's first one whole); the main matrix covers the default
 	forEachCombination(t, "generictracer/BpfH2WholeBlocks", generictracerbpf.LoadBpf, []constOption{
 		{"g_h2_whole_header_blocks", []any{true}},
+		// with bpf_loop, the block of a dropped header event is counted
+		{"g_bpf_loop_enabled", []any{true, false}},
+		{"g_skip_loopback_ports", []any{[8]uint16{}, [8]uint16{9002}}},
 		{"g_traces_ctx_v1_enabled", []any{true}},
 	})
 

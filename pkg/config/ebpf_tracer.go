@@ -128,6 +128,14 @@ type EBPFTracer struct {
 	// That count can name the wrong host on a connection first seen mid-life.
 	HTTP2WholeHeaderBlocks bool `yaml:"http2_whole_header_blocks" env:"OTEL_EBPF_BPF_HTTP2_WHOLE_HEADER_BLOCKS" validate:"boolean"`
 
+	// SkipLoopbackPorts (Meesho fork) leaves out connections over the loopback
+	// interface to these server ports, on both of their ends and before they
+	// reach the events ring buffer. It is for calls that stay inside a pod, such
+	// as Envoy's ext_proc calls to a filter process beside it: they are no
+	// dependency, and can be as many as the requests themselves. At most 8. The
+	// Go-specific probes don't apply it.
+	SkipLoopbackPorts []uint16 `yaml:"skip_loopback_ports" env:"OTEL_EBPF_BPF_SKIP_LOOPBACK_PORTS" envSeparator:"," validate:"max=8,dive,gt=0"`
+
 	// Optimizes for getting requests information immediately when request response is seen
 	HighRequestVolume bool `yaml:"high_request_volume" env:"OTEL_EBPF_BPF_HIGH_REQUEST_VOLUME" validate:"boolean"`
 

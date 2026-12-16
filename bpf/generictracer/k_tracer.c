@@ -16,6 +16,7 @@
 #include <common/msg_buffer.h>
 #include <common/preempt_guard.h>
 #include <common/protocol_defs.h>
+#include <common/skip_loopback.h>
 #include <common/sock_port_ns.h>
 #include <common/sockaddr.h>
 #include <common/ssl_connection.h>
@@ -478,6 +479,25 @@ setup_connection_to_pid_mapping(u64 id, pid_connection_info_t *p_conn, u16 orig_
     }
 }
 
+// Meesho fork: whether sk is a loopback connection left out by configuration
+// (g_skip_loopback_ports). The ports are read first, so with none configured
+// this compiles to nothing.
+static __always_inline bool is_skipped_sock(struct sock *sk) {
+    if (!g_skip_loopback_ports[0]) {
+        return false;
+    }
+    u16 local = 0;
+    u16 peer = 0;
+    BPF_CORE_READ_INTO(&local, sk, __sk_common.skc_num);
+    BPF_CORE_READ_INTO(&peer, sk, __sk_common.skc_dport);
+    if (!is_skip_loopback_port(g_skip_loopback_ports, local) &&
+        !is_skip_loopback_port(g_skip_loopback_ports, bpf_ntohs(peer))) {
+        return false;
+    }
+    connection_info_t conn = {};
+    return parse_sock_info(sk, &conn) && is_skipped_loopback(g_skip_loopback_ports, &conn);
+}
+
 // Main HTTP read and write operations are handled with tcp_sendmsg and tcp_recvmsg
 
 // The size argument here will be always the total response size.
@@ -496,6 +516,12 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
     }
 
     bpf_dbg_printk("=== kprobe/tcp_sendmsg id=%d, sock=%llx, size=%d ===", id, sk, size);
+
+    if (is_skipped_sock(sk)) {
+        // the return probe must not find another socket's arguments
+        bpf_map_delete_elem(&active_send_args, &id);
+        return 0;
+    }
 
     send_args_t s_args = {.size = size, .buffer_read = 0, .sock_ptr = (u64)sk};
 
@@ -664,6 +690,10 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_rate_check_app_limited, struct sock *sk) {
     }
 
     bpf_dbg_printk("=== kprobe/tcp_rate_check_app_limited(sendmsg) id=%d, sock=%llx ===", id, sk);
+
+    if (is_skipped_sock(sk)) {
+        return 0;
+    }
 
     send_args_t s_args = {
         .buffer_read = 0,
@@ -979,6 +1009,12 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_recvmsg,
 
     bpf_dbg_printk("=== kprobe/tcp_recvmsg id=%d, sock=%llx ===", id, sk);
 
+    if (is_skipped_sock(sk)) {
+        // the return probe must not find another socket's arguments
+        bpf_map_delete_elem(&active_recv_args, &id);
+        return 0;
+    }
+
     setup_recvmsg(id, sk, msg);
 
     return 0;
@@ -1007,6 +1043,10 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sock_recvmsg,
     BPF_CORE_READ_INTO(&sk, sock, sk);
 
     bpf_dbg_printk("=== kprobe/sock_recvmsg sock=%llx, socket=%llx ===", sk, sock);
+    if (sk && is_skipped_sock(sk)) {
+        bpf_map_delete_elem(&active_recv_args, &id);
+        return 0;
+    }
     if (sk) {
         setup_recvmsg(id, sk, msg);
     }
@@ -1265,6 +1305,10 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_cleanup_rbuf, struct sock *sk, int copied)
     }
 
     bpf_dbg_printk("=== kprobe/tcp_cleanup_rbuf(recvmsg) id=%d, copied_len=%d ===", id, copied);
+
+    if (is_skipped_sock(sk)) {
+        return 0;
+    }
 
     if (g_bpf_debug) {
         connection_info_t conn = {};

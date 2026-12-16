@@ -287,6 +287,10 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 
 	m["g_bpf_debug"] = p.cfg.EBPF.BpfDebug
 	m["g_h2_whole_header_blocks"] = p.cfg.EBPF.HTTP2WholeHeaderBlocks
+	// a fixed array in the kernel; the config validates the count
+	var skipLoopbackPorts [8]uint16
+	copy(skipLoopbackPorts[:], p.cfg.EBPF.SkipLoopbackPorts)
+	m["g_skip_loopback_ports"] = skipLoopbackPorts
 	m["g_bpf_traceparent_enabled"] = p.cfg.EBPF.TrackRequestHeaders || p.cfg.EBPF.ContextPropagation.IsEnabled()
 	m["g_bpf_traceresponse_enabled"] = p.cfg.EBPF.TraceResponseAdopt
 	// the generic tracer writes headers only on its Java paths (java_tls, Java HTTP/1)
