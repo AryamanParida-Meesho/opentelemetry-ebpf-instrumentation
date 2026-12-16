@@ -49,8 +49,8 @@ enum {
 // a header event and the block it carries are built in the large buffer scratch
 _Static_assert(sizeof(http2_grpc_request_t) + k_h2_header_block_max <= k_large_buf_max_size,
                "a header event with its block must fit the large buffer scratch");
-_Static_assert(k_h2_block_mem_size == k_large_buf_max_size,
-               "a dropped block is walked in the large buffer scratch");
+_Static_assert(sizeof(http2_grpc_request_t) + k_h2_header_block_max <= k_h2_block_walk_off,
+               "a dropped block is walked with state kept behind it");
 
 // decoder scratch buffers, kept off the BPF stack
 SCRATCH_MEM_SIZED(h2_tp_huff_win, k_h2_tp_huff_window)
@@ -194,7 +194,7 @@ static __always_inline void h2_read_ret_data(unsigned char *dst, const void *src
 // keep the rest of its table in place, so the connection counts them, and its
 // next event reports the count. event is the dropped event, still in the
 // scratch. Returns whether the block was counted.
-static __always_inline bool h2_account_dropped_block(const http2_grpc_request_t *event,
+static __always_inline bool h2_account_dropped_block(http2_grpc_request_t *event,
                                                      http2_conn_info_data_t *conn,
                                                      const frame_header_t *frame,
                                                      u8 event_type,
@@ -210,7 +210,7 @@ static __always_inline bool h2_account_dropped_block(const http2_grpc_request_t 
     const u32 available = event->len > 0 ? (u32)event->len : 0;
 
     bool ok = false;
-    const u32 inserts = h2_block_inserts((const unsigned char *)event,
+    const u32 inserts = h2_block_inserts((unsigned char *)event,
                                          block_len ? (u32)sizeof(*event) : inline_off,
                                          frame->length,
                                          frame->flags,

@@ -19,10 +19,20 @@ static inline long bpf_loop(unsigned int nr_loops,
     return 0;
 }
 
+#include <bpfcore/bpf_helpers.h>
+#undef SEC
+#define SEC(name)
+
 #include <common/h2_block_inserts.h>
 
-static unsigned char mem[k_h2_block_mem_size];
+static unsigned char mem[k_large_buf_max_size] __attribute__((aligned(8)));
 enum { k_off = 600 }; // a frame starts inside the scratch, after the event
+
+static void *scratch(void *map, const void *key) {
+    (void)map;
+    (void)key;
+    return mem;
+}
 
 static void check(const char *name,
                   const unsigned char *block,
@@ -82,6 +92,8 @@ static void test_not_counted(void) {
     const u8 end = k_h2_flag_end_headers;
     CHECK("a table size update", end, false, 0, 0x20, 0x44, 0x01, '/');
     CHECK("a string past the end", end, false, 0, 0x44, 0x05, '/');
+    CHECK("a length that stops half way", end, false, 0, 0x44, 0x7f);
+    CHECK("a name without its value", end, false, 0, 0x40, 0x01, 'a');
     CHECK("an integer that does not end", end, false, 0, 0xff, 0xff, 0xff, 0xff, 0xff);
     CHECK("more padding than payload", end | k_h2_flag_padded, false, 0, 0x09, 0x83);
     CHECK("a block that continues", 0, false, 0, 0x44, 0x01, '/');
@@ -106,10 +118,10 @@ static void test_long_block(void) {
     }
     check("long values", block, n, k_h2_flag_end_headers, n + k_h2_frame_header_len, true, 4);
 
-    memset(block, 0x83, k_h2_block_fields_max + 1);
-    check("more fields than are walked",
+    memset(block, 0x83, k_h2_block_steps_max + 1);
+    check("more steps than are taken",
           block,
-          k_h2_block_fields_max + 1,
+          k_h2_block_steps_max + 1,
           k_h2_flag_end_headers,
           sizeof(block),
           false,
@@ -117,6 +129,7 @@ static void test_long_block(void) {
 }
 
 int main(void) {
+    bpf_map_lookup_elem_hook = scratch;
     test_representations();
     test_frames();
     test_not_counted();
