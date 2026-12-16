@@ -447,15 +447,18 @@ static __always_inline u8 nodejs_manual_parent_span_id(u64 pid_tgid,
     return 1;
 }
 
+// A client call's parent request. With wire_tp, only a request of wire_tp's
+// trace qualifies (Meesho fork: the trace the caller kit kept in the goroutine).
 static __always_inline u8
-find_trace_for_client_request_with_t_key(const pid_connection_info_t *p_conn,
-                                         u16 orig_dport,
-                                         trace_key_t *t_key,
-                                         u64 pid_tgid,
-                                         lw_thread_t lw_thread,
-                                         tp_info_t *tp) {
+find_trace_for_client_request_with_wire(const pid_connection_info_t *p_conn,
+                                        u16 orig_dport,
+                                        trace_key_t *t_key,
+                                        u64 pid_tgid,
+                                        lw_thread_t lw_thread,
+                                        tp_info_t *tp,
+                                        const tp_info_t *wire_tp) {
     tp_info_pid_t *server_tp =
-        find_parent_trace(p_conn, pid_tgid, lw_thread, t_key, orig_dport, NULL);
+        find_parent_trace(p_conn, pid_tgid, lw_thread, t_key, orig_dport, wire_tp);
 
     if (server_tp && server_tp->valid && valid_trace(server_tp->tp.trace_id)) {
         bpf_dbg_printk("Found existing server tp for client call");
@@ -483,17 +486,36 @@ find_trace_for_client_request_with_t_key(const pid_connection_info_t *p_conn,
     return k_parent_status_none;
 }
 
-static __always_inline u8 find_trace_for_client_request(const pid_connection_info_t *p_conn,
-                                                        u16 orig_dport,
-                                                        lw_thread_t lw_thread,
-                                                        tp_info_t *tp) {
+static __always_inline u8
+find_trace_for_client_request_with_t_key(const pid_connection_info_t *p_conn,
+                                         u16 orig_dport,
+                                         trace_key_t *t_key,
+                                         u64 pid_tgid,
+                                         lw_thread_t lw_thread,
+                                         tp_info_t *tp) {
+    return find_trace_for_client_request_with_wire(
+        p_conn, orig_dport, t_key, pid_tgid, lw_thread, tp, NULL);
+}
+
+static __always_inline u8 find_trace_for_client_request_in_trace(const pid_connection_info_t *p_conn,
+                                                                 u16 orig_dport,
+                                                                 lw_thread_t lw_thread,
+                                                                 tp_info_t *tp,
+                                                                 const tp_info_t *wire_tp) {
 
     trace_key_t t_key = {0};
     trace_key_from_pid_tid(&t_key);
     const u64 pid_tgid = bpf_get_current_pid_tgid();
 
-    return find_trace_for_client_request_with_t_key(
-        p_conn, orig_dport, &t_key, pid_tgid, lw_thread, tp);
+    return find_trace_for_client_request_with_wire(
+        p_conn, orig_dport, &t_key, pid_tgid, lw_thread, tp, wire_tp);
+}
+
+static __always_inline u8 find_trace_for_client_request(const pid_connection_info_t *p_conn,
+                                                        u16 orig_dport,
+                                                        lw_thread_t lw_thread,
+                                                        tp_info_t *tp) {
+    return find_trace_for_client_request_in_trace(p_conn, orig_dport, lw_thread, tp, NULL);
 }
 
 static __always_inline u8

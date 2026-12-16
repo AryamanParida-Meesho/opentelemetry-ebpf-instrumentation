@@ -141,6 +141,12 @@ func (s *PIDSamplers) delete(m *ebpf.Map, pid app.PID) error {
 	return nil
 }
 
+// PIDKey is the {user_pid, ns} key of per-process BPF maps such as
+// pid_samplers: pid as the process's own namespace numbers it.
+func PIDKey(pid app.PID, ns uint32) (BpfPidInfoT, error) {
+	return pidSamplerKey(pid, ns)
+}
+
 func pidSamplerKey(pid app.PID, ns uint32) (BpfPidInfoT, error) {
 	pids, err := readNamespacePIDs(pid)
 	if err != nil {

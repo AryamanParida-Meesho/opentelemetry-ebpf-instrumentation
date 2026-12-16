@@ -71,6 +71,9 @@ type Tracer struct {
 	jvmUSDTManager   ebpfcommon.USDTSpecManager
 	pythonRuntime    *pythonRuntimeController
 	pythonExceptions *pythonExceptionController
+	// Meesho fork: the caller kit's goroutine trace (kit_goroutine.go)
+	kitGoroutineOn bool
+	kitGoroutine   *kitGoroutine
 }
 
 func tlog() *slog.Logger {
@@ -101,6 +104,8 @@ func New(pidFilter ebpfcommon.ServiceFilter, cfg *obi.Config, metrics imetrics.R
 	}
 	tracer.pythonRuntime = newPythonRuntimeController(tracer)
 	tracer.pythonExceptions = newPythonExceptionController(tracer)
+	tracer.kitGoroutineOn = cfg.EBPF.KitGoroutineTrace && ebpfcommon.SupportsKitGoroutineTrace(tracer.log)
+	tracer.kitGoroutine = newKitGoroutine(tracer.log)
 	return tracer
 }
 
@@ -147,6 +152,9 @@ func (p *Tracer) AllowPID(pid app.PID, ns uint32, fi *exec.FileInfo) {
 		return
 	}
 	p.writePIDSampler(pid, ns, serviceSource)
+	if p.kitGoroutineOn {
+		p.kitGoroutine.allow(p.bpfObjects.KitGoroutineOffsets, pid, ns, fi)
+	}
 	if err := p.rebuildValidPids(); err != nil {
 		p.log.Error("rebuilding the BPF PID filter", "error", err)
 		return
@@ -200,6 +208,7 @@ func (p *Tracer) BlockPID(pid app.PID, ns uint32) {
 			p.log.Error("removing the process sampler from eBPF", "pid", pid, "error", err)
 		}
 	}
+	p.kitGoroutine.block(p.bpfObjects.KitGoroutineOffsets, pid)
 
 	if err := p.rebuildValidPids(); err != nil {
 		p.log.Error("rebuilding the BPF PID filter", "error", err)
@@ -307,6 +316,7 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	}
 
 	m["g_traces_ctx_v1_enabled"] = p.traceCtxMapEnabled
+	m["g_kit_goroutine_enabled"] = p.kitGoroutineOn
 
 	return m
 }

@@ -9,6 +9,7 @@
 #include <common/common.h>
 #include <common/connection_info.h>
 #include <common/http_types.h>
+#include <common/kit_goroutine.h>
 #include <common/large_buffers.h>
 #include <common/lw_thread.h>
 #include <common/preempt_guard.h>
@@ -74,15 +75,30 @@ static __always_inline void set_tcp_trace_info(u32 type,
     server_or_client_trace(type, conn, lw_thread, tp_p, ssl, orig_dport, 0, BPF_ANY);
 }
 
+// Meesho fork: in a Go process built with the Meesho caller kit, the goroutine
+// making the call says which request's trace it works for, so only a request of
+// that trace can be the call's parent. With none in flight here (the request
+// came without a traceparent, or a goroutine outlived it), the call keeps the
+// kit's trace with no parent and userspace places it by time window.
 static __always_inline void tcp_get_client_trace_info(tcp_req_t *req,
                                                       const pid_connection_info_t *pid_conn,
                                                       lw_thread_t lw_thread,
                                                       u16 orig_dport) {
-    const u8 found = find_trace_for_client_request(pid_conn, orig_dport, lw_thread, &req->tp);
-    bpf_dbg_printk("Looking up client trace info, found=%d", found);
+    tp_info_t *kit_tp = kit_tp_mem();
+    const bool kit = kit_tp && kit_goroutine_trace(&req->pid, kit_tp);
+
+    const u8 found = find_trace_for_client_request_in_trace(
+        pid_conn, orig_dport, lw_thread, &req->tp, kit ? kit_tp : NULL);
+    bpf_dbg_printk("Looking up client trace info, found=%d, kit=%d", found, kit);
     req->parent_status = found;
     if (found) {
         urand_bytes(req->tp.span_id, SPAN_ID_SIZE_BYTES);
+    } else if (kit) {
+        __builtin_memcpy(req->tp.trace_id, kit_tp->trace_id, sizeof(req->tp.trace_id));
+        __builtin_memset(req->tp.parent_id, 0, sizeof(req->tp.parent_id));
+        urand_bytes(req->tp.span_id, SPAN_ID_SIZE_BYTES);
+        req->tp.flags = kit_tp->flags;
+        req->parent_status = k_parent_status_goroutine;
     } else {
         init_new_trace(&req->tp);
     }

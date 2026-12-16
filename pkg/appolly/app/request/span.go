@@ -1570,6 +1570,11 @@ type Span struct {
 	// differs from TraceID: the in-process id its egress calls carry. Only
 	// server spans set it; the api_dependency join uses both ids.
 	AliasTraceID trace.TraceID `json:"-"`
+	// TraceFromGoroutine (Meesho fork) marks a client span whose trace is the
+	// one the Meesho caller kit kept in the calling goroutine, with no parent
+	// found: the goroutine may have outlived its request, so the span counts
+	// for a request of that trace only inside the request's time window.
+	TraceFromGoroutine bool `json:"-"`
 	// ParentConditional marks a parent that may already have finished when this
 	// span started: BPF cannot tell at that moment, so the pipeline settles the
 	// link against the parent span's real end timestamp before export.

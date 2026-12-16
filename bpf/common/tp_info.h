@@ -32,10 +32,16 @@ enum parent_status : u8 {
     // response is under way only its content says where it ends, so userspace
     // settles the link against the parent span's real end timestamp
     k_parent_status_conditional = 2,
+    // Meesho fork: no parent was found; the trace is the one the Meesho caller
+    // kit kept in the calling goroutine (common/kit_goroutine.h), so userspace
+    // ties the span to a request of that trace only inside its time window
+    k_parent_status_goroutine = 3,
 };
 
 _Static_assert(k_parent_status_conditional == 2,
                "value mirrored in pkg/ebpf/common (parentStatusConditional)");
+_Static_assert(k_parent_status_goroutine == 3,
+               "value mirrored in pkg/ebpf/common (parentStatusGoroutine)");
 
 typedef struct tp_info_pid {
     tp_info_t tp;

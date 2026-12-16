@@ -369,8 +369,12 @@ func postProcessHTTPSpan(parseCtx *EBPFParseContext, httpSpan *request.Span, req
 	return *httpSpan
 }
 
-// mirrors the k_parent_status_* enum in bpf/common/trace_parent.h
-const parentStatusConditional = 2
+// mirror the k_parent_status_* enum in bpf/common/tp_info.h
+const (
+	parentStatusConditional = 2
+	// Meesho fork: the trace is the one the caller kit kept in the goroutine
+	parentStatusGoroutine = 3
+)
 
 func ReadHTTPInfoIntoSpan(parseCtx *EBPFParseContext, record *ringbuf.Record, filter ServiceFilter) (request.Span, bool, error) {
 	event, err := ReinterpretCast[BPFHTTPInfo](record.RawSample)

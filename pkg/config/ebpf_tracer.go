@@ -86,6 +86,12 @@ type EBPFTracer struct {
 	// carried no traceparent.
 	TraceResponseAdopt bool `yaml:"trace_response_adopt" env:"OTEL_EBPF_BPF_TRACE_RESPONSE_ADOPT" validate:"boolean"`
 
+	// KitGoroutineTrace (Meesho fork) reads, at each TCP client call (Redis,
+	// Mongo, SQL...) of a Go process built with the Meesho caller kit, the trace
+	// the kit keeps in the calling goroutine: only a request of that trace can be
+	// the call's parent. Needs kernel 5.15+ (bpf_task_pt_regs); off elsewhere.
+	KitGoroutineTrace bool `yaml:"kit_goroutine_trace" env:"OTEL_EBPF_BPF_KIT_GOROUTINE_TRACE" validate:"boolean"`
+
 	// Must be at least 0
 	HTTPRequestTimeout time.Duration `yaml:"http_request_timeout" env:"OTEL_EBPF_BPF_HTTP_REQUEST_TIMEOUT" validate:"gte=0"`
 

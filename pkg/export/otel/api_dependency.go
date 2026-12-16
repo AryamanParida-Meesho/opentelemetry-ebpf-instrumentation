@@ -123,6 +123,10 @@ type apiDepCall struct {
 	// server is where serverAddr runs when it is an IP, not a host name
 	server   apiDepPlace
 	parented bool
+	// windowOnly: the trace came from the caller kit's goroutine field with no
+	// parent found (Meesho fork). A goroutine can outlive the request it was
+	// started for, so the call needs an entry whose window holds it.
+	windowOnly bool
 }
 
 // apiDepEntry is an entry span remembered for its trace. viaAlias marks an
@@ -368,6 +372,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 		serverAddr: apiDepHost(apiDepServerAddr(span)),
 		server:     server,
 		parented:   span.ParentSpanID.IsValid(),
+		windowOnly: span.TraceFromGoroutine,
 	}
 	t := a.traceLocked(span.TraceID)
 	if e := t.entryFor(call.parentID); e != nil {
@@ -525,7 +530,7 @@ func attributeWaiting(t *apiDepTrace, c apiDepCall, now time.Time) (rec *apiDepR
 	if waited < apiDepMaxWait {
 		return nil, false
 	}
-	if len(entries) == 0 {
+	if len(entries) == 0 || c.windowOnly {
 		return nil, true
 	}
 	if sameAPI(entries) {

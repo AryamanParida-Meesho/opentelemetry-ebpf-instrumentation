@@ -820,6 +820,18 @@ func SupportsContextPropagationWithProbe(log *slog.Logger) bool {
 	return false
 }
 
+// SupportsKitGoroutineTrace reports whether kprobes can read the calling
+// task's user registers (bpf_task_pt_regs, kernel 5.15+), which the Meesho
+// caller kit's goroutine trace needs.
+func SupportsKitGoroutineTrace(log *slog.Logger) bool {
+	kernelMajor, kernelMinor := KernelVersion()
+	if kernelMajor > 5 || (kernelMajor == 5 && kernelMinor >= 15) {
+		return true
+	}
+	log.Info("caller kit goroutine trace disabled: needs kernel 5.15+", "major", kernelMajor, "minor", kernelMinor)
+	return false
+}
+
 func SupportsEBPFLoops(log *slog.Logger, overrideKernelVersion bool) bool {
 	if overrideKernelVersion {
 		log.Debug("Skipping kernel version check for bpf_loop functionality: user supplied confirmation of support")

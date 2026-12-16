@@ -360,6 +360,45 @@ func TestAPIDep_FireAndForgetAfterResponse(t *testing.T) {
 	assert.Equal(t, "trace", c.adds[0]["join"])
 }
 
+// A call whose trace came from the caller kit's goroutine field counts only
+// inside an entry's window: a goroutine can outlive the request it served.
+func TestAPIDep_GoroutineTraceNeedsWindow(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	T := tid(38)
+
+	tr.Span(withSpanID(window(serverSpan(T, "/entry"), 0, 50), 1, 0))
+	during := window(clientSpan(T, "/during", "redis", false), 10, 20)
+	during.TraceFromGoroutine = true
+	after := window(clientSpan(T, "/after", "redis", false), 60, 70)
+	after.TraceFromGoroutine = true
+	tr.Span(during)
+	tr.Span(after)
+	flush(tr)
+
+	require.Len(t, c.adds, 1, "the call after the response is dropped, not attributed by trace")
+	assert.Equal(t, "GET /during", c.adds[0]["dst_api"])
+	assert.Equal(t, "POST /entry", c.adds[0]["entry_api"])
+	assert.Equal(t, "trace", c.adds[0]["join"])
+}
+
+// A request that came without a traceparent: the kit's trace reaches the entry
+// through the traceresponse alias the kit echoed.
+func TestAPIDep_GoroutineTraceViaAlias(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	own, kit := tid(39), tid(40)
+
+	call := window(clientSpan(kit, "/stock", "redis", false), 10, 20)
+	call.TraceFromGoroutine = true
+	tr.Span(call)
+	entry := withSpanID(window(serverSpan(own, "/entry"), 0, 50), 1, 0)
+	entry.AliasTraceID = kit
+	tr.Span(entry)
+	flush(tr)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /entry", c.adds[0]["entry_api"])
+}
+
 func TestAPIDep_EntryHost(t *testing.T) {
 	tr, c, _ := newTestTracker()
 
