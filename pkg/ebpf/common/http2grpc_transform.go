@@ -1548,11 +1548,22 @@ func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
 	return h2OpensUnknown
 }
 
+// answered reports whether the stream's response was seen or the stream is done.
+func (h2c *h2Connection) answered(streamID uint32) bool {
+	if _, done := h2c.completed[streamID]; done {
+		return true
+	}
+	stream := h2c.streams[streamID]
+	return stream != nil && stream.responseSeen
+}
+
 // h2RequestCaptureIsResponse reports whether a block the kernel labelled a
 // request belongs to the response side. Response blocks open with :status.
-// Trailers open with a regular header on either side; they are the response's
-// when the kernel gave them the other side's event type, as it does when it
-// lost the stream before its trailers arrived.
+// Trailers open with a regular header on either side. They are the response's
+// after the stream's response, also when one process holds both ends of the
+// connection and both sides have one event type. They are too when the kernel
+// gave them the other side's event type, as it does when it lost the stream
+// before its trailers arrived.
 func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info, capture []byte) bool {
 	switch h2CaptureOpening(h2c.hdec, capture) {
 	case h2OpensRequest:
@@ -1561,7 +1572,7 @@ func h2RequestCaptureIsResponse(h2c *h2Connection, event *BPFHTTP2Info, capture 
 	case h2OpensStatus:
 		return true
 	case h2OpensTrailers:
-		return h2c.reqTypeKnown && event.Type != h2c.reqType
+		return h2c.answered(event.StreamId) || (h2c.reqTypeKnown && event.Type != h2c.reqType)
 	}
 	return false
 }

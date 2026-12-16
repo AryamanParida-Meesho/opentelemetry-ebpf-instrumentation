@@ -81,3 +81,47 @@ func TestDroppedBlockCountIsARunningTotal(t *testing.T) {
 	entries, _, _ := h2c.hdec.DebugState()
 	require.Equal(t, 4, entries, "only the block's own insertions")
 }
+
+// One process holds both ends of the connection, so the kernel gives requests
+// and responses one event type, and takes trailers that come after the stream
+// ended for a request's. They belong to the response: in the request table they
+// would move every later reference, and a header's value would read as a path.
+func TestSelfCallTrailersStayOutOfTheRequestTable(t *testing.T) {
+	request := newFramer(t)
+	response := newFramer(t)
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	const connID = 903
+
+	observe := func(frame []byte, stream uint32, eventType uint8) {
+		t.Helper()
+		event := h2Event(frame, nil, connID, stream)
+		if eventType == EventTypeKHTTP2ResponseHeaders {
+			event = h2Event(nil, frame, connID, stream)
+		}
+		if stream != 1 {
+			event.HpackFlags = 0
+		}
+		observeH2Headers(t, parseContext, event, eventType)
+	}
+
+	user := func(id string) hpack.HeaderField { return hpack.HeaderField{Name: "x-user-id", Value: id} }
+	observe(request(grpcRequest(pathA, user("1001"))...), 1, EventTypeKHTTP2RequestHeaders)
+	observe(response(
+		hpack.HeaderField{Name: ":status", Value: "200"},
+		hpack.HeaderField{Name: "content-type", Value: "application/grpc"},
+	), 1, EventTypeKHTTP2ResponseHeaders)
+	// the trailers, labelled a request
+	observe(response(
+		hpack.HeaderField{Name: "grpc-status", Value: "0"},
+		hpack.HeaderField{Name: "grpc-message", Value: ""},
+	), 1, EventTypeKHTTP2RequestHeaders)
+
+	observe(request(grpcRequest(pathB, user("1002"))...), 3, EventTypeKHTTP2RequestHeaders)
+	observe(request(grpcRequest(pathA, user("1003"))...), 5, EventTypeKHTTP2RequestHeaders)
+
+	h2c, ok := parseContext.h2c.Peek(connID)
+	require.True(t, ok)
+	require.Equal(t, pathB, h2c.streams[3].request.path)
+	require.Equal(t, pathA, h2c.streams[5].request.path)
+	require.Equal(t, "identity-grpc.example.int", h2c.streams[5].request.authority)
+}
