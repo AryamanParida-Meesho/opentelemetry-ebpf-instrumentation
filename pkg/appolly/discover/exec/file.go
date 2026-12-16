@@ -49,6 +49,7 @@ type FileInfo struct {
 	pythonFinal map[app.PID]appruntime.PythonRuntimeMetricFinal
 
 	runtimeMetricServiceSource *FileInfo
+	goTracers                  bool
 
 	cmdExePath     string
 	proExeLinkPath string
@@ -127,6 +128,23 @@ func (fi *FileInfo) RuntimeMetricServiceSource() *FileInfo {
 	defer fi.mu.RUnlock()
 
 	return fi.runtimeMetricServiceSource
+}
+
+// SetGoTracers marks an executable that keeps the Go-specific tracers when they are skipped by default.
+func (fi *FileInfo) SetGoTracers(keep bool) {
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+
+	fi.goTracers = keep
+}
+
+// SkipsGoTracers tells whether the executable is traced without the Go-specific tracers,
+// given the default for all the executables.
+func (fi *FileInfo) SkipsGoTracers(skipByDefault bool) bool {
+	fi.mu.RLock()
+	defer fi.mu.RUnlock()
+
+	return skipByDefault && !fi.goTracers
 }
 
 // Identity getters. Fields are set at construction and never mutated, so

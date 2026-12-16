@@ -78,7 +78,12 @@ func (u *CriteriaUpdater) Update(ctx context.Context, cfg *obi.Config) error {
 		return err
 	}
 
-	return u.updates.ReplaceWithSampler(ctx, include, exclude, &cfg.Traces.SamplerConfig)
+	return u.updates.Submit(ctx, services.CriteriaUpdate{
+		Include:       include,
+		Exclude:       exclude,
+		SamplerConfig: &cfg.Traces.SamplerConfig,
+		GoTracers:     goTracersCriteria(cfg),
+	})
 }
 
 func withoutSelectionAndSinks(cfg *obi.Config) obi.Config {
@@ -103,6 +108,7 @@ func withoutSelectionAndSinks(cfg *obi.Config) obi.Config {
 	fixed.Discovery.ExcludeServices = nil
 	fixed.Discovery.DefaultExcludeInstrument = nil
 	fixed.Discovery.DefaultExcludeServices = nil
+	fixed.Discovery.GoSpecificTracersFor = nil
 	return fixed
 }
 
@@ -228,6 +234,9 @@ func (m *Matcher) refresh(ctx context.Context, update services.CriteriaUpdate) e
 	if update.SamplerConfig != nil {
 		next.samplerConfig = update.SamplerConfig
 	}
+	if update.GoTracers != nil {
+		next.GoTracersCriteria = update.GoTracers
+	}
 	next.ProcessHistory = map[app.PID]ProcessMatch{}
 	freshPorts, err := next.refreshRetainedPorts(update.Context, m)
 	if err != nil {
@@ -253,7 +262,13 @@ func (m *Matcher) refresh(ctx context.Context, update services.CriteriaUpdate) e
 				}
 				hasConflict = true
 			}
-			if !reflect.DeepEqual(samplingConfig(previous), samplingConfig(replacement)) {
+			switch {
+			case previous.GoTracers != replacement.GoTracers:
+				// Tracers are chosen when a process is attached, so it is attached again.
+				events = append(events,
+					Event[ProcessMatch]{Type: EventDeleted, Obj: previous},
+					Event[ProcessMatch]{Type: EventCreated, Obj: replacement})
+			case !reflect.DeepEqual(samplingConfig(previous), samplingConfig(replacement)):
 				events = append(events, Event[ProcessMatch]{Type: EventUpdated, Obj: replacement})
 			}
 			continue
@@ -299,6 +314,7 @@ func (m *Matcher) refresh(ctx context.Context, update services.CriteriaUpdate) e
 	m.Criteria = next.Criteria
 	m.ExcludeCriteria = next.ExcludeCriteria
 	m.samplerConfig = next.samplerConfig
+	m.GoTracersCriteria = next.GoTracersCriteria
 	m.ProcessHistory = next.ProcessHistory
 
 	if len(events) > 0 {

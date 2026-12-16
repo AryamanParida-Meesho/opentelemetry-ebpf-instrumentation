@@ -15,6 +15,7 @@ import (
 	"github.com/shirou/gopsutil/v4/process"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app"
+	"go.opentelemetry.io/obi/pkg/appolly/app/svc"
 	"go.opentelemetry.io/obi/pkg/appolly/services"
 	ebpfcommon "go.opentelemetry.io/obi/pkg/ebpf/common"
 	"go.opentelemetry.io/obi/pkg/obi"
@@ -50,6 +51,7 @@ func criteriaMatcherProvider(
 		Criteria:            configCriteria,
 		ExcludeCriteria:     ExcludingCriteria(cfg),
 		LogEnricherCriteria: LogEnricherFindingCriteria(cfg),
+		GoTracersCriteria:   goTracersCriteria(cfg),
 		ProcessHistory:      map[app.PID]ProcessMatch{},
 		Input:               input.Subscribe(msg.SubscriberName("discover.CriteriaMatcher")),
 		Output:              output,
@@ -68,6 +70,9 @@ type Matcher struct {
 	Criteria            []services.Selector
 	ExcludeCriteria     []services.Selector
 	LogEnricherCriteria []services.Selector
+	// GoTracersCriteria selects the processes that keep the Go-specific tracers
+	// while discovery.skip_go_specific_tracers is set.
+	GoTracersCriteria []services.Selector
 	// ProcessHistory keeps track of the processes that have been already matched and submitted for
 	// instrumentation.
 	// Without criteria updates, this avoids inspecting matched processes again when they open new ports.
@@ -89,6 +94,8 @@ type ProcessMatch struct {
 	LogEnricherCriteria []services.Selector
 	Process             *services.ProcessInfo
 	SamplerConfig       *services.SamplerConfig
+	// GoTracers tells that the process keeps the Go-specific tracers when they are skipped by default.
+	GoTracers bool
 	// DynamicSelectorPID is the runtime dynamic-selection owner PID. It is set by DynamicMatcher
 	// on direct matches and inherited unchanged by child processes matched via PPid. CriteriaMatcher
 	// leaves it zero so static discovery continues to use ProcPID downstream.
@@ -220,7 +227,13 @@ func (m *Matcher) matchCriteria(obj ProcessAttrs, proc *services.ProcessInfo, fi
 		m.Log.Debug("found process", "pid", proc.Pid, "comm", proc.ExePath, "metadata",
 			obj.metadata, "podLabels", obj.podLabels, "criteria", criteria, "logEnricherCriteria", logEnricherCriteria)
 
-		return &ProcessMatch{Criteria: criteria, LogEnricherCriteria: logEnricherCriteria, Process: proc, SamplerConfig: m.samplerConfig}
+		return &ProcessMatch{
+			Criteria:            criteria,
+			LogEnricherCriteria: logEnricherCriteria,
+			Process:             proc,
+			SamplerConfig:       m.samplerConfig,
+			GoTracers:           m.keepsGoTracers(&obj, proc),
+		}
 	}
 
 	if len(logEnricherCriteria) > 0 {
@@ -276,6 +289,7 @@ func (m *Matcher) filterCreated(obj ProcessAttrs, findingCriteria []services.Sel
 		m.Log.Debug("found process by matching the process parent id", "pid", proc.Pid, "ppid", proc.PPid, "comm", proc.ExePath, "metadata", obj.metadata)
 
 		procMatch.Process = proc
+		procMatch.GoTracers = m.keepsGoTracers(&obj, proc)
 
 		m.ProcessHistory[obj.pid] = procMatch
 
@@ -318,6 +332,26 @@ func (m *Matcher) isExcluded(obj *ProcessAttrs, proc *services.ProcessInfo) bool
 		}
 	}
 	return false
+}
+
+// goTracersCriteria is empty when every Go process gets the Go-specific tracers, so that
+// editing the selection has no effect on them.
+func goTracersCriteria(cfg *obi.Config) []services.Selector {
+	if !cfg.Discovery.SkipGoSpecificTracers {
+		return []services.Selector{}
+	}
+	return GlobsAsSelector(cfg.Discovery.GoSpecificTracersFor)
+}
+
+// keepsGoTracers is false for a process known to be written in another language, so a
+// refresh of the Go tracers selection leaves its instrumentation alone.
+func (m *Matcher) keepsGoTracers(obj *ProcessAttrs, proc *services.ProcessInfo) bool {
+	if obj.detectedType != svc.InstrumentableUnknown && obj.detectedType != svc.InstrumentableGolang {
+		return false
+	}
+	return slices.ContainsFunc(m.GoTracersCriteria, func(criterion services.Selector) bool {
+		return m.matchProcess(obj, proc, criterion)
+	})
 }
 
 func (m *Matcher) matchProcess(obj *ProcessAttrs, p *services.ProcessInfo, a services.Selector) bool {

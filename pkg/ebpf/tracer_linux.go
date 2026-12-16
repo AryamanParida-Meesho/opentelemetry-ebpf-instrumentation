@@ -632,6 +632,18 @@ func (pt *ProcessTracer) UnlinkExecutable(info *exec.FileInfo, generation uint64
 	}
 
 	pt.removeInstrumenter(key, i)
+	// Probes that other executables share stay attached: without the offsets they ignore this
+	// executable, whose processes may go on with the generic tracers.
+	for _, p := range pt.Programs {
+		if offsetsTracer, ok := p.(offsetsScopedTracer); ok {
+			offsetsTracer.UnregisterOffsets(key.Dev, key.Ino)
+		}
+	}
+}
+
+// offsetsScopedTracer keeps the offsets passed to RegisterOffsets until the executable is unlinked.
+type offsetsScopedTracer interface {
+	UnregisterOffsets(dev, ino uint64)
 }
 
 // executableScopedTracer keeps state shared by all processes of an executable

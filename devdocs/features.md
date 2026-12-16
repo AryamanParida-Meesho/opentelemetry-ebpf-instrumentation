@@ -105,6 +105,26 @@ To turn this off and fallback to the normal network based instrumentation for Go
 `discovery.skip_go_specific_tracers` to `true` in the config, or set the environment variable
 `OTEL_EBPF_SKIP_GO_SPECIFIC_TRACERS=true`.
 
+With the Go-specific tracers turned off, `discovery.go_specific_tracers_for` lists the Go services that keep them. It takes
+the same selectors as `discovery.instrument`:
+
+```yaml
+discovery:
+  instrument:
+    - k8s_namespace: "*"
+  skip_go_specific_tracers: true
+  go_specific_tracers_for:
+    - k8s_namespace: checkout
+```
+
+Every other Go service is instrumented at the network level. Both groups need to match `discovery.instrument`, and
+`discovery.exclude_instrument` still leaves a service out completely. A config refresh applies edits to the list without a
+restart: only the processes that enter or leave it are attached again.
+
+Uprobes are attached to the executable file. When containers on one node run the same image, and only some of them are on
+the list, the probes also fire in the others and return at once. Those containers pay for the traps, and their requests
+are still reported once, from the network level.
+
 | Library                        |  Protocol  |              Versions | Methods | Secure | Propagates Context | Limitations
 |:-------------------------------|:----------:|----------------------:|---------|:------:|-------------------:|------------:
 | net/http                       |    HTTP    |               >= 1.17 | All     |  Yes   |                Yes |         N/A

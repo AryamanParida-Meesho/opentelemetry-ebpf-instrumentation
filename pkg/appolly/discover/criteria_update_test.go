@@ -24,6 +24,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"go.opentelemetry.io/obi/pkg/appolly/app"
+	"go.opentelemetry.io/obi/pkg/appolly/app/svc"
 	"go.opentelemetry.io/obi/pkg/appolly/services"
 	"go.opentelemetry.io/obi/pkg/export"
 	"go.opentelemetry.io/obi/pkg/internal/testutil"
@@ -414,6 +415,119 @@ func TestCriteriaRefreshRunningProcesses(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("matcher did not stop")
 	}
+}
+
+func goTracersFor(exePath string) services.GlobDefinitionCriteria {
+	return services.GlobDefinitionCriteria{{Path: services.NewGlob(exePath)}}
+}
+
+func TestCriteriaRefreshGoTracersSelection(t *testing.T) {
+	original := processInfo
+	t.Cleanup(func() { processInfo = original })
+	paths := map[app.PID]string{10: "/srv/a", 11: "/srv/b", 12: "/srv/a"}
+	processInfo = func(p ProcessAttrs) (*services.ProcessInfo, error) {
+		return &services.ProcessInfo{Pid: p.pid, ExePath: paths[p.pid]}, nil
+	}
+	config := func(skip bool, selected services.GlobDefinitionCriteria) *obi.Config {
+		cfg := criteriaConfig(t, "    - exe_path: /srv/*\n")
+		cfg.Discovery.SkipGoSpecificTracers = skip
+		cfg.Discovery.GoSpecificTracersFor = selected
+		return cfg
+	}
+	type change struct {
+		Type      WatchEventType
+		GoTracers bool
+	}
+
+	for _, tc := range []struct {
+		name          string
+		skip          bool
+		initial, next services.GlobDefinitionCriteria
+		created       map[app.PID]bool
+		changes       map[app.PID][]change
+	}{{
+		name:    "service added",
+		skip:    true,
+		next:    goTracersFor("/srv/a"),
+		created: map[app.PID]bool{10: false, 11: false, 12: false},
+		changes: map[app.PID][]change{10: {{EventDeleted, false}, {EventCreated, true}}},
+	}, {
+		name:    "service replaced",
+		skip:    true,
+		initial: goTracersFor("/srv/a"),
+		next:    goTracersFor("/srv/b"),
+		created: map[app.PID]bool{10: true, 11: false, 12: false},
+		changes: map[app.PID][]change{
+			10: {{EventDeleted, true}, {EventCreated, false}},
+			11: {{EventDeleted, false}, {EventCreated, true}},
+		},
+	}, {
+		name:    "list removed",
+		skip:    true,
+		initial: goTracersFor("/srv/a"),
+		created: map[app.PID]bool{10: true, 11: false, 12: false},
+		changes: map[app.PID][]change{10: {{EventDeleted, true}, {EventCreated, false}}},
+	}, {
+		name:    "same services",
+		skip:    true,
+		initial: goTracersFor("/srv/a"),
+		next:    goTracersFor("/srv/[a]"),
+		created: map[app.PID]bool{10: true, 11: false, 12: false},
+	}, {
+		name:    "Go tracers not skipped",
+		initial: goTracersFor("/srv/a"),
+		next:    goTracersFor("/srv/b"),
+		created: map[app.PID]bool{10: false, 11: false, 12: false},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial := config(tc.skip, tc.initial)
+			updater := NewCriteriaUpdater(initial)
+			input := make(chan []Event[ProcessAttrs])
+			output := msg.NewQueue[[]Event[ProcessMatch]](msg.ChannelBufferLen(10))
+			events := output.Subscribe()
+			matcher := &Matcher{
+				Log: slog.Default(), Criteria: FindingCriteria(initial), GoTracersCriteria: goTracersCriteria(initial),
+				ProcessHistory: map[app.PID]ProcessMatch{}, Input: input, Output: output,
+				CriteriaUpdates: updater.Updates(),
+			}
+			go matcher.Run(t.Context())
+
+			// PID 12 runs a selected executable path, but it is known not to be a Go process.
+			input <- []Event[ProcessAttrs]{
+				{Type: EventCreated, Obj: ProcessAttrs{pid: 10, detectedType: svc.InstrumentableGolang}},
+				{Type: EventCreated, Obj: ProcessAttrs{pid: 11}},
+				{Type: EventCreated, Obj: ProcessAttrs{pid: 12, detectedType: svc.InstrumentableJava}},
+			}
+			created := map[app.PID]bool{}
+			for _, ev := range testutil.ReadChannel(t, events, time.Second) {
+				created[ev.Obj.Process.Pid] = ev.Obj.GoTracers
+			}
+			require.Equal(t, tc.created, created)
+
+			require.NoError(t, updater.Update(t.Context(), config(tc.skip, tc.next)))
+			if len(tc.changes) == 0 {
+				select {
+				case unexpected := <-events:
+					t.Fatalf("unexpected events: %v", unexpected)
+				default:
+				}
+				return
+			}
+			changes := map[app.PID][]change{}
+			for _, ev := range testutil.ReadChannel(t, events, time.Second) {
+				pid := ev.Obj.Process.Pid
+				changes[pid] = append(changes[pid], change{ev.Type, ev.Obj.GoTracers})
+			}
+			require.Equal(t, tc.changes, changes)
+		})
+	}
+}
+
+func TestCriteriaUpdaterKeepsSkipGoTracersFixed(t *testing.T) {
+	initial := criteriaConfig(t, "    - exe_path: /srv/*\n")
+	next := criteriaConfig(t, "    - exe_path: /srv/*\n")
+	next.Discovery.SkipGoSpecificTracers = true
+	require.ErrorContains(t, NewCriteriaUpdater(initial).Update(t.Context(), next), "restart OBI")
 }
 
 func TestCriteriaRefreshRemovesNowExcludedProcess(t *testing.T) {

@@ -27,7 +27,10 @@ type CriteriaUpdate struct {
 	Include       []Selector
 	Exclude       []Selector
 	SamplerConfig *SamplerConfig
-	result        chan error
+	// GoTracers selects the processes that keep the Go-specific tracers.
+	// Nil leaves the running selection as it is.
+	GoTracers []Selector
+	result    chan error
 }
 
 // Deprecated: use NewCriteriaUpdatesWithSampler instead.
@@ -68,7 +71,13 @@ func (c *CriteriaUpdates) Replace(ctx context.Context, include, exclude []Select
 
 // ReplaceWithSampler also replaces the global sampler when sampler is non-nil.
 func (c *CriteriaUpdates) ReplaceWithSampler(ctx context.Context, include, exclude []Selector, sampler *SamplerConfig) error {
-	update := CriteriaUpdate{Context: ctx, Include: include, Exclude: exclude, SamplerConfig: sampler, result: make(chan error, 1)}
+	return c.Submit(ctx, CriteriaUpdate{Include: include, Exclude: exclude, SamplerConfig: sampler})
+}
+
+// Submit waits until the matcher applies update, or rejects it.
+func (c *CriteriaUpdates) Submit(ctx context.Context, update CriteriaUpdate) error {
+	update.Context = ctx
+	update.result = make(chan error, 1)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

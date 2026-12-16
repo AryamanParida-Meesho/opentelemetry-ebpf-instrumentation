@@ -794,6 +794,19 @@ func (p *Tracer) RegisterOffsets(fileInfo *exec.FileInfo, offsets *goexec.Offset
 	}
 }
 
+// UnregisterOffsets makes the Go probes ignore an executable. They stay attached to its file while
+// another executable uses them: containers of one image run the same file under different identities.
+func (p *Tracer) UnregisterOffsets(dev, ino uint64) {
+	if p.bpfObjects.GoOffsetsMap == nil {
+		return
+	}
+
+	key := executableIdentity{Dev: kernelDeviceNumber(dev), Ino: ino}
+	if err := p.bpfObjects.GoOffsetsMap.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		p.log.Debug("removing Go offsets failed", "ino", ino, "error", err)
+	}
+}
+
 func setFramerPaddingOffset(
 	offTable *BpfOffTableT,
 	offsets *goexec.Offsets,

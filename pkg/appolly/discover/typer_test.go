@@ -4,8 +4,10 @@
 package discover
 
 import (
+	"debug/elf"
 	"iter"
 	"log/slog"
+	"os"
 	"testing"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -566,6 +568,47 @@ func TestAsInstrumentable_UncachedPythonWorkerPreservesLogEnricherEnabled(t *tes
 	assert.Same(t, worker, instrumentable.FileInfo)
 	assert.Same(t, master, worker.RuntimeMetricServiceSource())
 	assert.True(t, instrumentable.LogEnricherEnabled)
+}
+
+func TestAsInstrumentableGoTracersPerProcess(t *testing.T) {
+	origFindProcLanguage := findProcLanguage
+	findProcLanguage = func(app.PID) svc.InstrumentableType { return svc.InstrumentableGolang }
+	defer func() { findProcLanguage = origFindProcLanguage }()
+
+	instrumentableCache, err := lru.New[cacheKey, instrumentedExecutable](100)
+	require.NoError(t, err)
+	ty := typer{
+		log:                 slog.Default(),
+		cfg:                 &obi.Config{Discovery: services.DiscoveryConfig{SkipGoSpecificTracers: true}},
+		currentPids:         map[app.PID]*exec.FileInfo{},
+		instrumentableCache: instrumentableCache,
+	}
+	self, err := os.Executable()
+	require.NoError(t, err)
+	process := func(pid app.PID, keepGoTracers bool) *exec.FileInfo {
+		elfFile, err := elf.Open(self)
+		require.NoError(t, err)
+		t.Cleanup(func() { elfFile.Close() })
+		fi := exec.New(exec.Init{Pid: pid, Dev: 42, Ino: 15, CmdExePath: self, ELF: elfFile})
+		fi.SetGoTracers(keepGoTracers)
+		return fi
+	}
+
+	skipped := ty.asInstrumentable(process(100, false))
+	assert.Equal(t, svc.InstrumentableGolang, skipped.Type)
+	assert.Nil(t, skipped.Offsets)
+	assert.Empty(t, ty.allGoFunctions, "Go functions are loaded for the first process that needs them")
+
+	// The cached classification of the same executable has no offsets, so it is inspected again.
+	kept := ty.asInstrumentable(process(101, true))
+	assert.Equal(t, svc.InstrumentableGolang, kept.Type)
+	assert.NotNil(t, kept.Offsets)
+
+	cached, ok := instrumentableCache.Get(cacheKey{Dev: 42, Ino: 15})
+	require.True(t, ok)
+	assert.False(t, cached.GoSkipped)
+	assert.True(t, process(102, false).SkipsGoTracers(true))
+	assert.False(t, process(103, false).SkipsGoTracers(false))
 }
 
 func TestMakeServiceAttrsExceptionSelection(t *testing.T) {

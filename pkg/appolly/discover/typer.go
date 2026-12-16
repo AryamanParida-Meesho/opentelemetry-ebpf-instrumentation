@@ -45,6 +45,8 @@ type instrumentedExecutable struct {
 	Type                 svc.InstrumentableType
 	Offsets              *goexec.Offsets
 	InstrumentationError error
+	// GoSkipped tells that the executable was classified without looking for Go functions.
+	GoSkipped bool
 }
 
 // ExecTyperProvider classifies the discovered executables according to the
@@ -248,6 +250,7 @@ func (t *typer) FilterClassify(evs []Event[ProcessMatch]) []Event[ebpf.Instrumen
 			if elfFile, err := findExecElf(ev.Obj.Process, &svcID); err != nil {
 				t.log.Debug("error finding process ELF. Ignoring", "error", err)
 			} else {
+				elfFile.SetGoTracers(ev.Obj.GoTracers)
 				t.currentPids[ev.Obj.Process.Pid] = elfFile
 				elfs = append(elfs, elfFile)
 			}
@@ -281,7 +284,8 @@ func (t *typer) FilterClassify(evs []Event[ProcessMatch]) []Event[ebpf.Instrumen
 // in case of belonging to a forked process, returns its parent.
 func (t *typer) asInstrumentable(execElf *exec.FileInfo) ebpf.Instrumentable {
 	log := t.log.With("pid", execElf.Pid(), "comm", execElf.CmdExePath())
-	if ic, ok := t.instrumentableCache.Get(cacheKey{Dev: execElf.Dev(), Ino: execElf.Ino()}); ok {
+	// An executable cached without looking for Go functions is inspected again for a process that needs them.
+	if ic, ok := t.instrumentableCache.Get(cacheKey{Dev: execElf.Dev(), Ino: execElf.Ino()}); ok && (!ic.GoSkipped || t.skipsGoTracers(execElf)) {
 		log.Debug("new instance of existing executable", "type", ic.Type)
 		if ic.Type == svc.InstrumentablePython {
 			ancestor := execElf
@@ -338,7 +342,8 @@ func (t *typer) asInstrumentable(execElf *exec.FileInfo) ebpf.Instrumentable {
 	// executable path, open port, we respect that choice and find the language for the pipeline.
 	detectedType := findProcLanguage(execElf.Pid())
 
-	if !t.cfg.Discovery.SkipGoSpecificTracers && detectedType == svc.InstrumentableGolang && err == nil {
+	goSkipped := t.skipsGoTracers(execElf)
+	if !goSkipped && detectedType == svc.InstrumentableGolang && err == nil {
 		log.Warn("ELF binary appears to be a Go program, but no offsets were found",
 			"comm", execElf.CmdExePath(), "pid", execElf.Pid())
 
@@ -349,7 +354,7 @@ func (t *typer) asInstrumentable(execElf *exec.FileInfo) ebpf.Instrumentable {
 		"child", child, "language", detectedType.String())
 	// Return the instrumentable without offsets, as it is identified as a generic
 	// (or non-instrumentable Go proxy) executable
-	t.instrumentableCache.Add(cacheKey{Dev: execElf.Dev(), Ino: execElf.Ino()}, instrumentedExecutable{Type: detectedType, Offsets: nil, InstrumentationError: err})
+	t.instrumentableCache.Add(cacheKey{Dev: execElf.Dev(), Ino: execElf.Ino()}, instrumentedExecutable{Type: detectedType, Offsets: nil, InstrumentationError: err, GoSkipped: goSkipped})
 	if detectedType == svc.InstrumentablePython {
 		lifecycle.SetRuntimeMetricServiceSource(execElf)
 	}
@@ -370,10 +375,18 @@ func (t *typer) asInstrumentable(execElf *exec.FileInfo) ebpf.Instrumentable {
 	}
 }
 
+func (t *typer) skipsGoTracers(execElf *exec.FileInfo) bool {
+	return execElf.SkipsGoTracers(t.cfg.Discovery.SkipGoSpecificTracers)
+}
+
 func (t *typer) inspectOffsets(execElf *exec.FileInfo) (*goexec.Offsets, bool, error) {
-	if t.cfg.Discovery.SkipGoSpecificTracers {
+	if t.skipsGoTracers(execElf) {
 		t.log.Debug("skipping inspection for Go functions", "pid", execElf.Pid(), "comm", execElf.CmdExePath())
 		return nil, false, nil
+	}
+	// With the Go tracers skipped by default, the functions are loaded for the first process that keeps them.
+	if t.cfg.Discovery.SkipGoSpecificTracers && t.allGoFunctions == nil {
+		t.loadAllGoFunctionNames()
 	}
 	t.log.Debug("inspecting", "pid", execElf.Pid(), "comm", execElf.CmdExePath())
 	offsets, err := goexec.InspectOffsets(execElf, t.allGoFunctions)

@@ -1255,6 +1255,47 @@ func (r *executableScopedRecorder) UnregisterExecutable(uint64, uint64) {
 	r.events = append(r.events, "unregister")
 }
 
+type offsetsRecorder struct {
+	stubTracer
+	unregistered []ExecutableKey
+}
+
+func (r *offsetsRecorder) UnregisterOffsets(dev, ino uint64) {
+	r.unregistered = append(r.unregistered, ExecutableKey{Dev: dev, Ino: ino})
+}
+
+func TestOffsetsFollowExecutableOnSharedProbes(t *testing.T) {
+	// two containers of one image: the same file to the kernel, two executables to OBI
+	firstKey, secondKey := ExecutableKey{Dev: 5, Ino: 10}, ExecutableKey{Dev: 6, Ino: 10}
+	closer := &countingCloser{}
+	shared := &instrumenter{
+		key:       firstKey,
+		uprobeKey: ExecutableKey{Dev: 7, Ino: 10},
+		closables: []io.Closer{closer},
+		modules:   map[uint64]struct{}{},
+	}
+	recorder := &offsetsRecorder{}
+	pt := &ProcessTracer{
+		log:             slog.Default(),
+		Programs:        []Tracer{recorder},
+		Instrumentables: map[ExecutableKey]*instrumenter{},
+	}
+	first := &Instrumentable{FileInfo: exec.New(exec.Init{Dev: firstKey.Dev, Ino: firstKey.Ino})}
+	second := &Instrumentable{FileInfo: exec.New(exec.Init{Dev: secondKey.Dev, Ino: secondKey.Ino})}
+	pt.commitInstrumenter(shared, first)
+	pt.commitInstrumenterForKey(secondKey, shared, second)
+
+	// the first executable leaves and comes back before its unlink is handled
+	stale := first.ExecutableGeneration
+	pt.commitInstrumenterForKey(firstKey, shared, first)
+	pt.UnlinkExecutable(first.FileInfo, stale)
+	assert.Empty(t, recorder.unregistered)
+
+	pt.UnlinkExecutable(first.FileInfo, first.ExecutableGeneration)
+	assert.Equal(t, []ExecutableKey{firstKey}, recorder.unregistered)
+	assert.Equal(t, int32(0), closer.closes.Load(), "the second executable still uses the probes")
+}
+
 func TestExecutableScopedStateFollowsReplacement(t *testing.T) {
 	key := ExecutableKey{Dev: 5, Ino: 10}
 	fileInfo := exec.New(exec.Init{Dev: key.Dev, Ino: key.Ino})

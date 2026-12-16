@@ -114,6 +114,11 @@ type DiscoveryConfig struct {
 	// This can be enabled to use generic HTTP tracers only, no Go-specifics will be used:
 	SkipGoSpecificTracers bool `yaml:"skip_go_specific_tracers" env:"OTEL_EBPF_SKIP_GO_SPECIFIC_TRACERS"`
 
+	// GoSpecificTracersFor selects the Go services that keep the Go-specific tracers while SkipGoSpecificTracers is set.
+	// Every other Go service is traced by the generic tracers only. It has no effect while SkipGoSpecificTracers is unset.
+	// The selected services must also match the Instrument selection.
+	GoSpecificTracersFor GlobDefinitionCriteria `yaml:"go_specific_tracers_for"`
+
 	// Debugging only option. Make sure the kernel side doesn't filter any PIDs, force user space filtering.
 	BPFPidFilterOff bool `yaml:"bpf_pid_filter_off" env:"OTEL_EBPF_BPF_PID_FILTER_OFF"`
 
@@ -163,6 +168,9 @@ func (c *DiscoveryConfig) Validate() error {
 	}
 	if err := c.ExcludeInstrument.Validate(); err != nil {
 		return fmt.Errorf("error in exclude_instrument YAML property: %w", err)
+	}
+	if err := c.GoSpecificTracersFor.Validate(); err != nil {
+		return fmt.Errorf("error in go_specific_tracers_for YAML property: %w", err)
 	}
 	return nil
 }
