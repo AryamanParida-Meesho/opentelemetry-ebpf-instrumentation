@@ -123,6 +123,11 @@ typedef struct http2_grpc_request {
     u8 req_hpack_gen;
     u8 resp_hpack_gen;
     u8 _pad1;
+    // Meesho fork: HPACK table entries, per direction since the connection began,
+    // that header blocks inserted whose event was dropped. Userspace holds their
+    // place in its table, so later references still resolve.
+    u32 req_hpack_lost;
+    u32 resp_hpack_lost;
     // we need this to filter traces from unsolicited processes that share the executable
     // with other instrumented processes
     pid_info_t pid;

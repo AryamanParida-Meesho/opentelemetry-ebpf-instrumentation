@@ -416,6 +416,18 @@ func (d *Decoder) MarkUnreliable() {
 	d.gapAt = -1
 }
 
+// SkipInserts records that the peer inserted n entries in blocks that were never
+// observed. They stay unknown, but hold their places, so references to the
+// entries tracked before and after them still resolve. An unknown entry counts
+// the size of an empty field, a lower bound of its own: the table never evicts
+// an entry before the peer does, and the peer references none it evicted.
+func (d *Decoder) SkipInserts(n uint32) {
+	// this many empty fields fill the table, whatever it held
+	for range min(n, d.dynTab.maxSize/entryOverhead) {
+		d.insert(HeaderField{Name: unknownName})
+	}
+}
+
 // lookupFailed handles a reference past the tracked table. While fully in sync
 // that means insertions were missed, so the table can no longer be trusted;
 // while partial or with a gap pending it is just a reference to an entry the

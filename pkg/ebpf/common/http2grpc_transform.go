@@ -68,6 +68,10 @@ type h2Connection struct {
 	// last HPACK poisoning generations the kernel reported per direction
 	reqGen  uint8
 	respGen uint8
+	// entries inserted so far by header blocks whose event the kernel dropped,
+	// as last reported per direction
+	reqLost  uint32
+	respLost uint32
 	// event type of this connection's request blocks, learnt from blocks that
 	// open with a request pseudo-header
 	reqType      uint8
@@ -939,6 +943,35 @@ func markH2DecodersUnreliable(h2c *h2Connection, event *BPFHTTP2Info, headerEven
 		slog.Debug("h2 hpack reset", "reason", "kernel gap", "dir", "response", "conn", event.NewConnId, "gen", event.RespHpackGen)
 		h2c.hdecRet.MarkUnreliable()
 	}
+	skipDroppedH2Inserts(h2c, event)
+}
+
+// skipDroppedH2Inserts makes room in each table for the entries of header blocks
+// whose event the ring buffer had no room for. The kernel counted them, so the
+// names tracked before the drop stay readable. It comes after the gap checks: a
+// restarted table is empty, and unknown entries in it change nothing.
+func skipDroppedH2Inserts(h2c *h2Connection, event *BPFHTTP2Info) {
+	if n := hpackLostSince(&h2c.reqLost, event.ReqHpackLost); n > 0 {
+		slog.Debug("h2 hpack dropped block", "dir", "request", "conn", event.NewConnId, "entries", n)
+		h2c.hdec.SkipInserts(n)
+		// a dropped block may have carried another :authority unseen
+		h2c.anchorBroken = true
+	}
+	if n := hpackLostSince(&h2c.respLost, event.RespHpackLost); n > 0 {
+		slog.Debug("h2 hpack dropped block", "dir", "response", "conn", event.NewConnId, "entries", n)
+		h2c.hdecRet.SkipInserts(n)
+	}
+}
+
+// hpackLostSince is how many entries total counts beyond the last report. A late
+// event from before it reports none.
+func hpackLostSince(last *uint32, total uint32) uint32 {
+	n := total - *last
+	if int32(n) <= 0 {
+		return 0
+	}
+	*last = total
+	return n
 }
 
 // markH2RequestCut handles a request block decoded only up to a cut. With an
@@ -1043,6 +1076,10 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	}
 	if newConn && !known {
 		h2c.fromStart = true
+	}
+	if !known {
+		// the tables start here: what was dropped before predates them
+		h2c.reqLost, h2c.respLost = event.ReqHpackLost, event.RespHpackLost
 	}
 	markH2DecodersUnreliable(h2c, event, true)
 	// The fields before the cut of a truncated block still decode in order, but

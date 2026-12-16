@@ -7,6 +7,7 @@
 #include <bpfcore/bpf_helpers.h>
 
 #include <common/globals.h>
+#include <common/h2_block_inserts.h>
 #include <common/h2_defs.h>
 #include <common/h2_header_block.h>
 #include <common/iov_iter.h>
@@ -48,6 +49,8 @@ enum {
 // a header event and the block it carries are built in the large buffer scratch
 _Static_assert(sizeof(http2_grpc_request_t) + k_h2_header_block_max <= k_large_buf_max_size,
                "a header event with its block must fit the large buffer scratch");
+_Static_assert(k_h2_block_mem_size == k_large_buf_max_size,
+               "a dropped block is walked in the large buffer scratch");
 
 // decoder scratch buffers, kept off the BPF stack
 SCRATCH_MEM_SIZED(h2_tp_huff_win, k_h2_tp_huff_window)
@@ -141,6 +144,8 @@ static __always_inline void h2_set_hpack_state(http2_grpc_request_t *ev,
                       ((conn->resp_hpack_poisoned != 0) * h2_hpack_resp_unreliable);
     ev->req_hpack_gen = conn->req_hpack_poisoned;
     ev->resp_hpack_gen = conn->resp_hpack_poisoned;
+    ev->req_hpack_lost = conn->req_hpack_lost;
+    ev->resp_hpack_lost = conn->resp_hpack_lost;
 }
 
 static __always_inline void
@@ -184,12 +189,53 @@ static __always_inline void h2_read_ret_data(unsigned char *dst, const void *src
     bpf_probe_read(dst + k_half, k_half, (const unsigned char *)src + k_half);
 }
 
+// Meesho fork: a header event the ring buffer had no room for takes its block
+// with it. How many table entries the block inserts is all userspace needs to
+// keep the rest of its table in place, so the connection counts them, and its
+// next event reports the count. event is the dropped event, still in the
+// scratch. Returns whether the block was counted.
+static __always_inline bool h2_account_dropped_block(const http2_grpc_request_t *event,
+                                                     http2_conn_info_data_t *conn,
+                                                     const frame_header_t *frame,
+                                                     u8 event_type,
+                                                     u32 block_len,
+                                                     u32 captured) {
+    if (!g_bpf_loop_enabled || !conn) {
+        return false;
+    }
+
+    const bool request = event_type == k_event_type_k_http2_request_headers;
+    const u32 inline_off = request ? __builtin_offsetof(http2_grpc_request_t, data)
+                                   : __builtin_offsetof(http2_grpc_request_t, ret_data);
+    const u32 available = event->len > 0 ? (u32)event->len : 0;
+
+    bool ok = false;
+    const u32 inserts = h2_block_inserts((const unsigned char *)event,
+                                         block_len ? (u32)sizeof(*event) : inline_off,
+                                         frame->length,
+                                         frame->flags,
+                                         min(block_len ? block_len : captured, available),
+                                         &ok);
+    if (!ok) {
+        return false;
+    }
+
+    if (request) {
+        conn->req_hpack_lost += inserts;
+    } else {
+        conn->resp_hpack_lost += inserts;
+    }
+    return true;
+}
+
 // The header block a HEADERS frame opens goes to userspace in a header event.
 // The event's inline capture holds the start of the block. When the block does
 // not fit there, the event record continues past the fixed struct with the
 // block itself from the frame header on, sized by h2_header_block_append_len.
-// Returns how many bytes from the frame header on the event holds, 0 when it
-// was not sent.
+// Returns how many bytes from the frame header on userspace can account for: the
+// ones the event holds, or the whole frame when the ring buffer had no room for
+// the event but the entries its block inserts were counted
+// (h2_account_dropped_block). 0 when userspace cannot know of them.
 static __always_inline u32 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
                                                   const frame_header_t *frame,
                                                   u8 event_type) {
@@ -256,7 +302,9 @@ static __always_inline u32 http2_emit_hpack_event(grpc_frames_ctx_t *g_ctx,
     u32 size = sizeof(*event) + block_len;
     bpf_clamp_umax(size, sizeof(*event) + k_h2_header_block_max);
     if (events_ringbuf_output(event, size) != 0) {
-        return 0;
+        return h2_account_dropped_block(event, conn, frame, event_type, block_len, captured)
+                   ? frame->length + k_frame_header_len
+                   : 0;
     }
     return h2_header_event_holds(block_len, captured);
 }
