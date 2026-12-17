@@ -94,7 +94,7 @@ trace_key_from_pid_tid_with_p_key(trace_key_t *t_key, const pid_key_t *p_key, u6
 
 static __always_inline tp_info_pid_t *find_nginx_parent_trace(const pid_connection_info_t *p_conn,
                                                               u16 orig_dport) {
-    if (!process_uses_any(k_uses_nginx)) {
+    if (!process_uses_any_of(p_conn->pid, k_uses_nginx)) {
         return NULL;
     }
 
@@ -115,7 +115,7 @@ static __always_inline tp_info_pid_t *find_nginx_parent_trace(const pid_connecti
 }
 
 static __always_inline tp_info_pid_t *find_puma_parent_trace(u64 id) {
-    if (!process_uses_any(k_uses_puma)) {
+    if (!process_uses_any_of(pid_from_pid_tgid(id), k_uses_puma)) {
         return NULL;
     }
 
@@ -137,7 +137,7 @@ static __always_inline tp_info_pid_t *find_puma_parent_trace(u64 id) {
 
 static __always_inline tp_info_pid_t *
 find_nodejs_parent_trace(const pid_connection_info_t *p_conn, u16 orig_dport, u64 pid_tgid) {
-    if (!process_uses_any(k_uses_nodejs)) {
+    if (!process_uses_any_of(pid_from_pid_tgid(pid_tgid), k_uses_nodejs)) {
         return NULL;
     }
 
@@ -242,7 +242,7 @@ find_python_parent_trace(const trace_key_t *t_key, u64 pid_tgid, u8 *allow_paren
     if (allow_parent_fallback) {
         *allow_parent_fallback = 1;
     }
-    if (!process_uses_any(k_uses_python)) {
+    if (!process_uses_any_of(pid_from_pid_tgid(pid_tgid), k_uses_python)) {
         return NULL;
     }
 
@@ -275,10 +275,10 @@ find_python_parent_trace(const trace_key_t *t_key, u64 pid_tgid, u8 *allow_paren
     return server_tp;
 }
 
-static __always_inline tp_info_pid_t *find_parent_java_trace(trace_key_t *t_key,
-                                                             const tp_info_t *wire_tp) {
+static __always_inline tp_info_pid_t *
+find_parent_java_trace(trace_key_t *t_key, u32 pid, const tp_info_t *wire_tp) {
     // without tasks, find_parent_process_trace finds all there is
-    if (!process_uses_any(k_uses_java_threads)) {
+    if (!process_uses_any_of(pid, k_uses_java_threads)) {
         return NULL;
     }
 
@@ -418,7 +418,8 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
         }
     }
 
-    tp_info_pid_t *java_parent = find_parent_java_trace(t_key, wire_tp);
+    tp_info_pid_t *java_parent =
+        find_parent_java_trace(t_key, pid_from_pid_tgid(pid_tgid), wire_tp);
     if (java_parent) {
         return java_parent;
     }
@@ -452,7 +453,7 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
 static __always_inline u8 nodejs_manual_parent_span_id(u64 pid_tgid,
                                                        const unsigned char *trace_id,
                                                        unsigned char *span_id_out) {
-    if (!process_uses_any(k_uses_nodejs)) {
+    if (!process_uses_any_of(pid_from_pid_tgid(pid_tgid), k_uses_nodejs)) {
         return 0;
     }
     // no shadow: this thread is not inside a Node.js manual span

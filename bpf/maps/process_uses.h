@@ -46,6 +46,9 @@ static __always_inline bool process_uses_any_of(u32 pid, u64 uses) {
     return !seen || (*seen & uses);
 }
 
+// Only for programs that run in the context of the process. What a packet runs
+// asks with the pid of its connection: another process may be on the CPU, and
+// socket filters may not ask who is before 6.10.
 static __always_inline bool process_uses_any(u64 uses) {
     return process_uses_any_of(bpf_get_current_pid_tgid() >> 32, uses);
 }
