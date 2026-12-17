@@ -11,6 +11,7 @@
 
 static bool g_bpf_debug = false;
 static bool g_bpf_traceparent_enabled = false;
+static bool g_bpf_traceresponse_enabled = false;
 static bool g_bpf_header_propagation = false;
 static bool g_bpf_probe_write_user_enabled = false;
 static bool g_bpf_java_http1_enabled = false;

@@ -484,11 +484,10 @@ h2_walk_keep_cut(const grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *me
 }
 
 // The bytes end here: settles what they leave open, for the next call.
-static __always_inline void
-h2_walk_finish(grpc_frames_ctx_t *g_ctx,
-               h2_walk_t *w,
-               unsigned char *mem,
-               http2_conn_info_data_t *conn) {
+static __always_inline void h2_walk_finish(grpc_frames_ctx_t *g_ctx,
+                                           h2_walk_t *w,
+                                           unsigned char *mem,
+                                           http2_conn_info_data_t *conn) {
     if (!conn) {
         w->left = 0;
         return;

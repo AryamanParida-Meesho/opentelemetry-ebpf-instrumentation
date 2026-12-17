@@ -458,6 +458,12 @@ func (p *Tracer) KProbes() map[string]ebpfcommon.ProbeDesc {
 			Required: false,
 			Start:    p.bpfObjects.ObiKprobeTcpRateCheckAppLimited,
 		}
+		// the sends of sockets in our sockmap, which reach TCP as pages
+		kp["tcp_bpf_sendmsg"] = ebpfcommon.ProbeDesc{
+			Required: false,
+			Start:    p.bpfObjects.ObiKprobeTcpBpfSendmsg,
+			End:      p.bpfObjects.ObiKretprobeTcpBpfSendmsg,
+		}
 	}
 
 	return kp

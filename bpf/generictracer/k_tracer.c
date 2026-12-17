@@ -35,6 +35,7 @@
 #include <generictracer/maps/java_http1_requests.h>
 #include <generictracer/maps/listening_ports.h>
 #include <generictracer/maps/sock_filter_buffers.h>
+#include <generictracer/maps/sockmap_sends.h>
 #include <generictracer/maps/tcp_connection_map.h>
 #include <generictracer/protocol_common.h>
 #include <generictracer/protocol_http.h>
@@ -835,6 +836,130 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
     return 0;
 }
 
+// The connection of a send by sk, sorted as the maps keep it.
+static __always_inline bool
+connection_of_send(struct sock *sk, u64 id, pid_connection_info_t *p_conn, u16 *orig_dport) {
+    if (!parse_sock_info(sk, &p_conn->conn)) {
+        return false;
+    }
+    *orig_dport = p_conn->conn.d_port;
+    sort_connection_info(&p_conn->conn);
+    p_conn->pid = pid_from_pid_tgid(id);
+    return true;
+}
+
+// The sends of a socket in a sockmap begin here. The bytes are still where the
+// application has them, and all of them can be read.
+SEC("kprobe/tcp_bpf_sendmsg")
+int BPF_KPROBE_GUARDED(obi_kprobe_tcp_bpf_sendmsg,
+                       struct sock *sk,
+                       struct msghdr *msg,
+                       size_t size) {
+    (void)ctx;
+    const u64 id = bpf_get_current_pid_tgid();
+
+    if (!g_bpf_loop_enabled || !valid_pid(id)) {
+        return 0;
+    }
+    // the probes of this send must not find the one before it
+    bpf_map_delete_elem(&sockmap_sends, &id);
+
+    pid_connection_info_t p_conn = {};
+    u16 orig_dport = 0;
+    if (!size || is_skipped_sock(sk) || !connection_of_send(sk, id, &p_conn, &orig_dport)) {
+        return 0;
+    }
+    const http2_conn_info_data_t *conn = bpf_map_lookup_elem(&ongoing_http2_connections, &p_conn);
+    if (!conn || (conn->flags & WITH_SSL)) {
+        return 0;
+    }
+
+    u32 segs = 0;
+    const void *src = msghdr_source(msg, &segs);
+    if (!src) {
+        return 0;
+    }
+    const sockmap_send_t send = {
+        .sock_ptr = (u64)sk,
+        .src = (u64)src,
+        .segs = segs,
+        .size = (u32)size,
+        .seq = BPF_CORE_READ((struct tcp_sock *)sk, write_seq),
+    };
+    bpf_map_update_elem(&sockmap_sends, &id, &send, BPF_ANY);
+    return 0;
+}
+
+// Where the next send of the application starts is only known now: a sockmap
+// program may have put headers of its own into this one.
+SEC("kretprobe/tcp_bpf_sendmsg")
+int BPF_KRETPROBE_GUARDED(obi_kretprobe_tcp_bpf_sendmsg, int sent_len) {
+    (void)ctx;
+    const u64 id = bpf_get_current_pid_tgid();
+    const sockmap_send_t *send = bpf_map_lookup_elem(&sockmap_sends, &id);
+    if (!send) {
+        return 0;
+    }
+    if (send->walked) {
+        struct sock *sk = (struct sock *)send->sock_ptr;
+        pid_connection_info_t p_conn = {};
+        u16 orig_dport = 0;
+        if (connection_of_send(sk, id, &p_conn, &orig_dport)) {
+            const u32 sent = sent_len > 0 ? (u32)sent_len : 0;
+            h2_flow_sent(&p_conn,
+                         orig_dport,
+                         BPF_CORE_READ((struct tcp_sock *)sk, write_seq),
+                         send->size > sent ? send->size - sent : 0);
+        }
+    }
+    bpf_map_delete_elem(&sockmap_sends, &id);
+    return 0;
+}
+
+// Walks the frames of a send noted by the probe above, once, after the sockmap
+// program went over it. Returns false when the send was not noted.
+static __always_inline bool walk_sockmap_send(void *ctx,
+                                              u64 id,
+                                              struct sock *sk,
+                                              const pid_connection_info_t *p_conn,
+                                              const egress_key_t *e_key,
+                                              u16 orig_dport) {
+    sockmap_send_t *send = bpf_map_lookup_elem(&sockmap_sends, &id);
+    if (!send || send->sock_ptr != (u64)sk) {
+        return false;
+    }
+    bpf_map_delete_elem(&msg_buffers, e_key); // a copy of what is read here
+    if (send->walked) {
+        return true; // the rest of it, in another piece
+    }
+    send->walked = 1;
+
+    const u32 seq = send->seq;
+    const u32 size = send->size;
+    http2_conn_info_data_t *conn = NULL;
+    const enum h2_place place = h2_flow_enter(p_conn, TCP_SEND, orig_dport, seq, size, &conn);
+    if (place == k_h2_place_body) {
+        return true;
+    }
+    if (!conn) {
+        // not where the last one ended: the walk finds out what that means
+        conn = bpf_map_lookup_elem(&ongoing_http2_connections, p_conn);
+    }
+    if (conn) {
+        h2_walk_frames(ctx,
+                       conn,
+                       p_conn,
+                       (const void *)send->src,
+                       send->segs,
+                       size,
+                       seq,
+                       TCP_SEND,
+                       orig_dport,
+                       sk);
+    }
+    return true;
+}
+
 // This is a backup path kprobe in case tcp_sendmsg doesn't fire, which
 // happens on certain kernels if sk_msg is attached.
 SEC("kprobe/tcp_rate_check_app_limited")
@@ -872,6 +997,10 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_rate_check_app_limited, struct sock *sk) {
         connect_ssl_to_connection(id, &s_args.p_conn, TCP_SEND, orig_dport);
         setup_connection_to_pid_mapping(id, &s_args.p_conn, orig_dport);
         cp_support_established(&s_args.p_conn);
+
+        if (walk_sockmap_send(ctx, id, sk, &s_args.p_conn, &e_key, orig_dport)) {
+            return 0;
+        }
 
         u64 *ssl = is_ssl_connection(&s_args.p_conn);
         if (!ssl) {

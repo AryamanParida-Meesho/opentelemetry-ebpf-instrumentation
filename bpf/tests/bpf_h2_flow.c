@@ -21,6 +21,7 @@ enum { k_seq = 1000, k_peer_port = 8080, k_own_port = 41234 };
 static const pid_connection_info_t followed = {
     .conn = {.s_port = k_own_port, .d_port = k_peer_port}, .pid = 7};
 static http2_conn_info_data_t connection;
+static http2_conn_info_data_t *walk; // what h2_flow_enter hands over
 
 static void *test_map_lookup(void *map, const void *key) {
     if (map != &ongoing_http2_connections || memcmp(key, &followed, sizeof(followed)) != 0) {
@@ -40,7 +41,8 @@ static h2_flow_t *setup(u32 skip) {
 }
 
 static enum h2_place enter(u32 seq, u32 len) {
-    return h2_flow_enter(&followed, TCP_SEND, k_peer_port, seq, len);
+    walk = NULL;
+    return h2_flow_enter(&followed, TCP_SEND, k_peer_port, seq, len, &walk);
 }
 
 static void check(const char *name, u32 want, u32 got) {
@@ -53,6 +55,7 @@ static void check(const char *name, u32 want, u32 got) {
 static void test_body(void) {
     const h2_flow_t *sends = setup(100);
     check("inside a body", k_h2_place_body, enter(k_seq, 60));
+    check("nothing to walk", 1, walk == NULL);
     check("the body left", 40, sends->skip);
     check("where the next bytes start", k_seq + 60, sends->next_seq);
     check("to the end of the body", k_h2_place_body, enter(k_seq + 60, 40));
@@ -64,6 +67,7 @@ static void test_body(void) {
 static void test_frames(void) {
     const h2_flow_t *sends = setup(100);
     check("past the body", k_h2_place_frames, enter(k_seq, 101));
+    check("with the connection to walk", 1, walk == &connection);
     check("the body is still to be skipped", 100, sends->skip);
     check("the bytes are still to be walked", k_seq, sends->next_seq);
 
@@ -92,7 +96,7 @@ static void test_unknown(void) {
     other.pid++;
     check("another process",
           k_h2_place_unknown,
-          h2_flow_enter(&other, TCP_SEND, k_peer_port, k_seq, 60));
+          h2_flow_enter(&other, TCP_SEND, k_peer_port, k_seq, 60, &walk));
 }
 
 // a process that calls itself holds both ends, each with two directions
@@ -100,10 +104,27 @@ static void test_flows(void) {
     setup(100);
     check("the reads of the same end",
           k_h2_place_unknown,
-          h2_flow_enter(&followed, TCP_RECV, k_peer_port, k_seq, 60));
+          h2_flow_enter(&followed, TCP_RECV, k_peer_port, k_seq, 60, &walk));
     check("the sends of the other end",
           k_h2_place_unknown,
-          h2_flow_enter(&followed, TCP_SEND, k_own_port, k_seq, 60));
+          h2_flow_enter(&followed, TCP_SEND, k_own_port, k_seq, 60, &walk));
+}
+
+// headers a sockmap program adds move the next send on, what was not sent moves
+// it back
+static void test_sent(void) {
+    h2_flow_t *sends = setup(0);
+    sends->next_seq = k_seq + 60;
+    h2_flow_sent(&followed, k_peer_port, k_seq + 60 + 68, 0);
+    check("it grew", k_h2_place_frames, enter(k_seq + 128, 9));
+    check("where it would have started", k_h2_place_unknown, enter(k_seq + 60, 9));
+
+    h2_flow_sent(&followed, k_peer_port, k_seq + 20, 40);
+    check("sent in part", k_seq + 60, sends->next_seq);
+
+    setup(0)->synced = 0;
+    h2_flow_sent(&followed, k_peer_port, k_seq + 60, 0);
+    check("a lost place stays lost", k_seq, sends->next_seq);
 }
 
 int main(void) {
@@ -111,6 +132,7 @@ int main(void) {
     test_frames();
     test_unknown();
     test_flows();
+    test_sent();
     printf("bpf_h2_flow: all tests passed\n");
     return 0;
 }

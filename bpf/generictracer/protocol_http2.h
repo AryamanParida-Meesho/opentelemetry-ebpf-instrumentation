@@ -1274,8 +1274,8 @@ int GUARDED_PROG(obi_protocol_http2, void *, ctx) {
     g_ctx->stream.pid_conn = args->pid_conn;
 
     if (g_bpf_loop_enabled) {
-        if (h2_walk_begin(
-                g_ctx, bpf_map_lookup_elem(&ongoing_http2_connections, &args->pid_conn))) {
+        if (h2_walk_begin(g_ctx,
+                          bpf_map_lookup_elem(&ongoing_http2_connections, &args->pid_conn))) {
             h2_tail_call(ctx, g_ctx, k_tail_protocol_http2_walk);
         }
         return 0;

@@ -56,3 +56,18 @@ static __always_inline enum h2_place h2_flow_enter(const pid_connection_info_t *
     flow->skip -= len;
     return k_h2_place_body;
 }
+
+// A send that may have grown on its way, by the headers a sockmap program adds:
+// the next bytes of the application start at end_seq, or unsent before what was
+// walked when the socket did not take all of it.
+static __always_inline void
+h2_flow_sent(const pid_connection_info_t *pid_conn, u16 orig_dport, u32 end_seq, u32 unsent) {
+    http2_conn_info_data_t *conn = bpf_map_lookup_elem(&ongoing_http2_connections, pid_conn);
+    if (!conn) {
+        return;
+    }
+    h2_flow_t *flow = &conn->flow[h2_flow_index(pid_conn, TCP_SEND, orig_dport) & k_h2_flows_mask];
+    if (flow->synced) {
+        flow->next_seq = end_seq + unsent;
+    }
+}

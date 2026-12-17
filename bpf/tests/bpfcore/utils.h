@@ -4,6 +4,7 @@
 #pragma once
 
 #include <bpfcore/vmlinux.h>
+#include <bpfcore/bpf_helpers.h>
 
 #define bpf_clamp_umax(VAR, UMAX)                                                                  \
     do {                                                                                           \
