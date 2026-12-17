@@ -1273,6 +1273,13 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
     }
 
     if (copied_len <= 0) {
+        // What follows is for a connection before its first bytes: after them the
+        // read that brought them has done it.
+        if (!in_sock && receives_by_tcp_recvmsg(sock_ptr) &&
+            BPF_CORE_READ((struct tcp_sock *)sock_ptr, bytes_received) > 0) {
+            bpf_map_delete_elem(&active_recv_args, &id);
+            return 0;
+        }
         if (parse_sock_info((struct sock *)sock_ptr, &info.conn)) {
             const u16 orig_dport = info.conn.d_port;
             sort_connection_info(&info.conn);
@@ -1432,11 +1439,8 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_cleanup_rbuf, struct sock *sk, int copied)
 
 SEC("kretprobe/tcp_recvmsg")
 int BPF_KRETPROBE_GUARDED(obi_kretprobe_tcp_recvmsg, int copied_len) {
+    // the arguments it needs are there only for a watched process
     const u64 id = bpf_get_current_pid_tgid();
-
-    if (!valid_pid(id)) {
-        return 0;
-    }
 
     bpf_dbg_printk("=== kretprobe_tcp_recvmsg id=%d, copied_len=%d ===", id, copied_len);
 
