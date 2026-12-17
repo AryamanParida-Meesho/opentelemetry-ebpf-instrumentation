@@ -19,6 +19,7 @@
 #include <common/trace_lifecycle.h>
 #include <common/trace_parent.h>
 
+#include <maps/process_uses.h>
 #include <maps/ongoing_tcp_req.h>
 #include <maps/tp_info_mem.h>
 
@@ -258,6 +259,13 @@ static __always_inline bool is_unix_sock_server(u8 direction, u16 orig_dport) {
     return (direction == TCP_RECV && orig_dport == 0);
 }
 
+// Whether a buffer starts as a RESP command does, an array of one to 99 strings
+// or more: "*2\r\n$3\r\nGET". No other protocol told apart here starts so.
+static __always_inline bool starts_resp_command(const unsigned char *buf) {
+    return buf[0] == '*' && buf[1] >= '1' && buf[1] <= '9' &&
+           (buf[2] == '\r' || (buf[2] >= '0' && buf[2] <= '9'));
+}
+
 static __always_inline void handle_unknown_tcp_connection(pid_connection_info_t *pid_conn,
                                                           void *u_buf,
                                                           int bytes_len,
@@ -270,9 +278,11 @@ static __always_inline void handle_unknown_tcp_connection(pid_connection_info_t 
     // NOTE: this shouldn't happen, but the is_server value may be incorrect,
     // for example if an unrelated service is bound to the process port (like the metrics server)
     const u32 netns = task_netns();
+    tcp_req_t *done = NULL;
     if (existing) {
         if (existing->direction == direction && existing->end_monotime_ns != 0) {
-            bpf_map_delete_elem(&ongoing_tcp_req, pid_conn);
+            // the new request takes its place
+            done = existing;
             existing = 0;
         }
     }
@@ -284,7 +294,9 @@ static __always_inline void handle_unknown_tcp_connection(pid_connection_info_t 
         // Determining the server information for unix sockets is only valid on request creation
         const bool is_server =
             is_listening(local_port, netns) || is_unix_sock_server(direction, orig_dport);
-        if (direction == TCP_RECV) {
+        if (done) {
+            // this end sent or received the request before this one too
+        } else if (direction == TCP_RECV) {
             cp_support_data_t *tk = bpf_map_lookup_elem(&cp_support_connect_info, pid_conn);
             if (tk && tk->real_client) {
                 bpf_dbg_printk("Got receive as first operation for client connection, ignoring...");
@@ -347,6 +359,12 @@ static __always_inline void handle_unknown_tcp_connection(pid_connection_info_t 
             req->protocol_type = protocol_type;
             task_pid(&req->pid);
             bpf_probe_read(req->buf, bytes_len, u_buf);
+            req->resp = protocol_type == k_protocol_type_unknown && !ssl &&
+                        lw_thread == k_lw_thread_none && !tcp_max_captured_bytes &&
+                        starts_resp_command(req->buf);
+            if (req->resp) {
+                note_process_use(k_uses_resp);
+            }
 
             req->tp.ts = bpf_ktime_get_ns();
 
@@ -365,7 +383,11 @@ static __always_inline void handle_unknown_tcp_connection(pid_connection_info_t 
                                   protocol_type,
                                   k_large_buf_action_init);
 
-            bpf_map_update_elem(&ongoing_tcp_req, pid_conn, req, BPF_ANY);
+            if (done) {
+                __builtin_memcpy(done, req, sizeof(*done));
+            } else {
+                bpf_map_update_elem(&ongoing_tcp_req, pid_conn, req, BPF_ANY);
+            }
         }
     } else if (existing->direction != direction) {
         const enum large_buf_action response_action =

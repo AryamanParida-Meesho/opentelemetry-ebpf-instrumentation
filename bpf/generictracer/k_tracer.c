@@ -521,14 +521,84 @@ static __always_inline bool receives_by_tcp_recvmsg(struct sock *sk) {
 }
 
 // off the stack, which the tcp_sendmsg probe has none left of
-SCRATCH_MEM_SIZED(h2_send_iter, sizeof(iovec_iter_ctx))
+SCRATCH_MEM_SIZED(send_iter, sizeof(iovec_iter_ctx))
+
+// For what finds a connection by the thread that last used it.
+static __always_inline void
+note_connection_of_thread(u64 id, pid_connection_info_t *p_conn, u16 orig_dport) {
+    if (process_uses_any(k_uses_tls | k_uses_java_threads | k_uses_python | k_uses_puma)) {
+        setup_connection_to_pid_mapping(id, p_conn, orig_dport);
+    }
+}
+
+// A write to or read of a connection that carries RESP commands. Its parser
+// keeps the start of a request and of its answer, so no more is copied, and no
+// other parser is asked. Returns true when nothing is left to do for the bytes.
+static __always_inline bool handle_resp(void *ctx,
+                                        u64 id,
+                                        iovec_iter_ctx *iter,
+                                        pid_connection_info_t *p_conn,
+                                        u32 len,
+                                        u8 direction,
+                                        u16 orig_dport,
+                                        struct sock *sk) {
+    if (!process_uses_any(k_uses_resp) || process_uses_any(k_uses_tls)) {
+        return false;
+    }
+    const tcp_req_t *req = bpf_map_lookup_elem(&ongoing_tcp_req, p_conn);
+    if (!req || !req->resp) {
+        return false;
+    }
+    const bool answer = req->direction != direction;
+    const bool answered = req->end_monotime_ns != 0;
+    if (answer && answered) {
+        if (direction == TCP_RECV) {
+            drop_recv_args(id);
+        }
+        return true; // the rest of an answer that was reported
+    }
+    if (!answer && !answered) {
+        return false; // the rest of a request
+    }
+
+    unsigned char *buf = iovec_memory();
+    call_protocol_args_t *args = protocol_args();
+    if (!buf || !args) {
+        return false;
+    }
+    u32 keep = answer ? k_tcp_res_len : k_tcp_max_len;
+    if (keep > len) {
+        keep = len;
+    }
+    if (keep < 3 || !read_iovec_ctx(iter, buf, keep) || (!answer && !starts_resp_command(buf))) {
+        return false;
+    }
+    args->pid_conn = *p_conn;
+    args->protocol_type = k_protocol_type_unknown;
+    args->ssl = NO_SSL;
+    args->direction = direction;
+    args->orig_dport = orig_dport;
+    args->lw_thread = k_lw_thread_none;
+    args->sock_ptr = (u64)sk;
+    args->u_buf = (u64)buf;
+    args->bytes_len = (int)min(len, (u32)k_iovec_max_len);
+    if (direction == TCP_SEND) {
+        // the return probe must not find another socket's arguments
+        bpf_map_delete_elem(&active_send_args, &id);
+    } else {
+        drop_recv_args(id);
+    }
+    note_connection_of_thread(id, p_conn, orig_dport);
+    preempt_guarded_tail_call(ctx, &jump_table, k_tail_protocol_tcp);
+    return false;
+}
 
 // A write to an HTTP/2 connection whose frames are followed. Returns true when
 // nothing is left to do for it.
 static __always_inline bool sendmsg_h2(void *ctx,
                                        u64 id,
                                        struct msghdr *msg,
-                                       const pid_connection_info_t *p_conn,
+                                       pid_connection_info_t *p_conn,
                                        u16 orig_dport,
                                        struct sock *sk,
                                        u32 size) {
@@ -540,10 +610,11 @@ static __always_inline bool sendmsg_h2(void *ctx,
     }
     // the return probe must not find another socket's arguments
     bpf_map_delete_elem(&active_send_args, &id);
+    note_connection_of_thread(id, p_conn, orig_dport);
     if (place == k_h2_place_body) {
         return true;
     }
-    iovec_iter_ctx *iter = (iovec_iter_ctx *)h2_send_iter_mem();
+    iovec_iter_ctx *iter = (iovec_iter_ctx *)send_iter_mem();
     if (!iter) {
         return false;
     }
@@ -555,6 +626,21 @@ static __always_inline bool sendmsg_h2(void *ctx,
     }
     h2_walk_frames(ctx, conn, p_conn, src, segs, size, seq, TCP_SEND, orig_dport, sk);
     return true;
+}
+
+static __always_inline bool sendmsg_resp(void *ctx,
+                                         u64 id,
+                                         struct msghdr *msg,
+                                         pid_connection_info_t *p_conn,
+                                         u16 orig_dport,
+                                         struct sock *sk,
+                                         u32 size) {
+    iovec_iter_ctx *iter = (iovec_iter_ctx *)send_iter_mem();
+    if (!iter || !process_uses_any(k_uses_resp)) {
+        return false;
+    }
+    get_iovec_ctx(iter, (struct iov_iter___dummy *)&msg->msg_iter);
+    return handle_resp(ctx, id, iter, p_conn, size, TCP_SEND, orig_dport, sk);
 }
 
 // Main HTTP read and write operations are handled with tcp_sendmsg and tcp_recvmsg
@@ -594,7 +680,8 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
         s_args.p_conn.pid = pid_from_pid_tgid(id);
         s_args.orig_dport = orig_dport;
 
-        if (size > 0 && sendmsg_h2(ctx, id, msg, &s_args.p_conn, orig_dport, sk, (u32)size)) {
+        if (size > 0 && (sendmsg_h2(ctx, id, msg, &s_args.p_conn, orig_dport, sk, (u32)size) ||
+                         sendmsg_resp(ctx, id, msg, &s_args.p_conn, orig_dport, sk, (u32)size))) {
             return 0;
         }
 
@@ -1229,9 +1316,10 @@ static __always_inline void mark_port_unreadable(u16 port) {
 // nothing is left to do for it.
 static __always_inline bool return_recvmsg_h2(void *ctx,
                                               recv_args_t *args,
-                                              const pid_connection_info_t *info,
+                                              pid_connection_info_t *info,
                                               u16 orig_dport,
                                               struct sock *sk,
+                                              u64 id,
                                               u32 seq,
                                               u32 copied_len) {
     u32 segs = 0;
@@ -1245,6 +1333,7 @@ static __always_inline bool return_recvmsg_h2(void *ctx,
         return false;
     }
     args->sock_ptr = 0; // the read is done with them
+    note_connection_of_thread(id, info, orig_dport);
     if (place == k_h2_place_frames) {
         h2_walk_frames(ctx, conn, info, src, segs, copied_len, seq, TCP_RECV, orig_dport, sk);
     }
@@ -1307,7 +1396,15 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
     sort_connection_info(&info.conn);
     info.pid = pid_from_pid_tgid(id);
     if (args && parsed &&
-        return_recvmsg_h2(ctx, args, &info, orig_dport, sock_ptr, seq, (u32)copied_len)) {
+        (return_recvmsg_h2(ctx, args, &info, orig_dport, sock_ptr, id, seq, (u32)copied_len) ||
+         handle_resp(ctx,
+                     id,
+                     (iovec_iter_ctx *)&args->iovec_ctx,
+                     &info,
+                     (u32)copied_len,
+                     TCP_RECV,
+                     orig_dport,
+                     sock_ptr))) {
         return 0;
     }
 

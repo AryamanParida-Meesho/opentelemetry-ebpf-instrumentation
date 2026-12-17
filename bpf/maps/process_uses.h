@@ -21,6 +21,7 @@ enum process_use : u64 {
     k_uses_nginx = 1 << 4,             // nginx_upstream
     k_uses_puma = 1 << 5,              // puma_worker_tasks
     k_uses_delayed_responses = 1 << 6, // http_info_t.delayed
+    k_uses_resp = 1 << 7,              // ongoing_tcp_req with tcp_req_t.resp
 };
 
 enum { k_process_uses_slots = 1 << 14 };
