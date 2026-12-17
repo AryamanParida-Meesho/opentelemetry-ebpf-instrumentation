@@ -349,13 +349,17 @@ static __always_inline void http2_grpc_start_finalize_server(http2_conn_stream_t
     }
 }
 
-static __always_inline void http2_grpc_start(void *ctx,
-                                             http2_conn_stream_t *s_key,
-                                             void *u_buf,
-                                             int len,
-                                             u8 direction,
-                                             u8 ssl,
-                                             u16 orig_dport) {
+// Records the request a HEADERS frame at u_buf opens, with held bytes of it
+// there, up to its trace context. Returns it in the scratch, with tp_p the
+// context to fill, or NULL when there is nothing more to do.
+static __always_inline http2_grpc_request_t *http2_grpc_begin(http2_conn_stream_t *s_key,
+                                                              void *u_buf,
+                                                              u32 held,
+                                                              int len,
+                                                              u8 direction,
+                                                              u8 ssl,
+                                                              u16 orig_dport,
+                                                              tp_info_pid_t **tp_p) {
     http2_grpc_request_t *existing = bpf_map_lookup_elem(&ongoing_http2_grpc, s_key);
     if (existing) {
         bpf_dbg_printk("already found existing grpcstart, ignoring this exchange");
@@ -364,19 +368,19 @@ static __always_inline void http2_grpc_start(void *ctx,
             // the uprobe's context comes from the running request itself
             existing->parent_status = k_parent_status_live;
         }
-        return;
+        return NULL;
     }
     http2_grpc_request_t *h2g_info = empty_http2_info();
     bpf_dbg_printk("http2/grpc start direction=%d stream=%d", direction, s_key->stream_id);
     //dbg_print_http_connection_info(&s_key->pid_conn.conn); // commented out since GitHub CI doesn't like this call
     if (!h2g_info) {
-        return;
+        return NULL;
     }
 
     http_connection_metadata_t *meta = connection_meta_by_direction(direction, PACKET_TYPE_REQUEST);
     if (!meta) {
         bpf_dbg_printk("Can't get meta memory or connection not found");
-        return;
+        return NULL;
     }
 
     h2g_info->flags = k_event_type_k_http2_request;
@@ -407,37 +411,38 @@ static __always_inline void http2_grpc_start(void *ctx,
 
     // past the end of the read the buffer holds stale bytes, e.g. an older request's traceparent
     bpf_memset(h2g_info->data, 0, sizeof(h2g_info->data));
-    u32 captured = len;
-    bpf_clamp_umax(captured, k_kprobes_http2_buf_size);
-    bpf_probe_read(h2g_info->data, captured, u_buf);
+    bpf_clamp_umax(held, k_kprobes_http2_buf_size);
+    bpf_probe_read(h2g_info->data, held, u_buf);
 
-    tp_info_pid_t *tp_p = tp_info_mem();
-    if (!tp_p) {
+    tp_info_pid_t *tp = tp_info_mem();
+    if (!tp) {
         bpf_map_update_elem(&ongoing_http2_grpc, s_key, h2g_info, BPF_ANY);
-        return;
+        return NULL;
     }
 
     // Clear trace/parent IDs — per-CPU scratch carries stale data and the
     // server finalize uses valid_trace(trace_id) to decide whether to keep
     // a parsed/looked-up traceparent or generate a fresh one
-    bpf_memset(tp_p->tp.trace_id, 0, sizeof(tp_p->tp.trace_id));
-    bpf_memset(tp_p->tp.parent_id, 0, sizeof(tp_p->tp.parent_id));
-    tp_p->tp.ts = bpf_ktime_get_ns();
-    tp_p->tp.flags = 1;
-    tp_p->valid = 1;
-    tp_p->written = 0;
-    tp_p->pid = s_key->pid_conn.pid;
-    tp_p->req_type = meta->type;
-    urand_bytes(tp_p->tp.span_id, SPAN_ID_SIZE_BYTES);
+    bpf_memset(tp->tp.trace_id, 0, sizeof(tp->tp.trace_id));
+    bpf_memset(tp->tp.parent_id, 0, sizeof(tp->tp.parent_id));
+    tp->tp.ts = bpf_ktime_get_ns();
+    tp->tp.flags = 1;
+    tp->valid = 1;
+    tp->written = 0;
+    tp->pid = s_key->pid_conn.pid;
+    tp->req_type = meta->type;
+    urand_bytes(tp->tp.span_id, SPAN_ID_SIZE_BYTES);
 
-    if (!is_client) {
-        // Server finalize tail-called to stay under verifier insn limit on 5.15
-        preempt_guarded_tail_call(
-            ctx, &jump_table, k_tail_protocol_http2_grpc_handle_start_frame_server);
-        http2_poison_hpack(s_key, 0, h2_hpack_req_unreliable | h2_hpack_resp_unreliable);
-        return;
-    }
+    *tp_p = tp;
+    return h2g_info;
+}
 
+// CLIENT start: the parent comes from the thread or the uprobe, not from the wire
+static __always_inline void http2_grpc_start_client(http2_conn_stream_t *s_key,
+                                                    http2_grpc_request_t *h2g_info,
+                                                    tp_info_pid_t *tp_p,
+                                                    u8 ssl,
+                                                    u16 orig_dport) {
     cp_support_data_t *cp = bpf_map_lookup_elem(&cp_support_connect_info, &s_key->pid_conn);
     if (cp) {
         // Refresh per stream — persistent H2 clients (Node grpc-js) carry a
@@ -478,6 +483,35 @@ static __always_inline void http2_grpc_start(void *ctx,
                            BPF_NOEXIST);
 
     bpf_map_update_elem(&ongoing_http2_grpc, s_key, h2g_info, BPF_ANY);
+}
+
+static __always_inline void http2_grpc_start(void *ctx,
+                                             http2_conn_stream_t *s_key,
+                                             void *u_buf,
+                                             int len,
+                                             u8 direction,
+                                             u8 ssl,
+                                             u16 orig_dport,
+                                             u8 walking) {
+    tp_info_pid_t *tp_p = NULL;
+    http2_grpc_request_t *h2g_info =
+        http2_grpc_begin(s_key, u_buf, (u32)len, len, direction, ssl, orig_dport, &tp_p);
+    if (!h2g_info || !tp_p) {
+        return;
+    }
+
+    if (h2g_info->type != k_event_type_http_client) {
+        // Server finalize tail-called to stay under verifier insn limit on 5.15
+        preempt_guarded_tail_call(
+            ctx, &jump_table, k_tail_protocol_http2_grpc_handle_start_frame_server);
+        // a walk has read the blocks already, so only this request is lost
+        if (!g_bpf_loop_enabled || !walking) {
+            http2_poison_hpack(s_key, 0, h2_hpack_req_unreliable | h2_hpack_resp_unreliable);
+        }
+        return;
+    }
+
+    http2_grpc_start_client(s_key, h2g_info, tp_p, ssl, orig_dport);
 }
 
 static __always_inline void
@@ -693,14 +727,27 @@ static __always_inline void h2_poison_unscanned(grpc_frames_ctx_t *g_ctx) {
                        h2_hpack_req_unreliable | h2_hpack_resp_unreliable);
 }
 
+static __always_inline void h2_walk_abandon(grpc_frames_ctx_t *g_ctx);
+
 // if the tail call returns it failed, so this stream and the rest of the buffer are not read
 static __always_inline void h2_tail_call(void *ctx, grpc_frames_ctx_t *g_ctx, u32 index) {
     preempt_guarded_tail_call(ctx, &jump_table, index);
+    if (g_bpf_loop_enabled && g_ctx->walking) {
+        h2_walk_abandon(g_ctx);
+        return;
+    }
     h2_poison_unscanned(g_ctx);
 }
 
+static __always_inline void h2_walk_resume(void *ctx, grpc_frames_ctx_t *g_ctx);
+
 // without this, only the first stream of a buffer is read
 static __always_inline void resume_frame_scan(void *ctx, grpc_frames_ctx_t *g_ctx) {
+    if (g_bpf_loop_enabled && g_ctx->walking) {
+        h2_walk_resume(ctx, g_ctx);
+        return;
+    }
+
     const frame_header_t frame = next_frame(g_ctx);
     if (!h2_keeps_cut_frame(g_ctx, &frame)) {
         g_ctx->pos += frame.length + k_frame_header_len;
@@ -812,7 +859,8 @@ int GUARDED_PROG(obi_protocol_http2_grpc_handle_start_frame, void *, ctx) {
                      args->bytes_len - g_ctx->pos,
                      args->direction,
                      args->ssl,
-                     args->orig_dport);
+                     args->orig_dport,
+                     g_ctx->walking);
 
     resume_frame_scan(ctx, g_ctx);
 
@@ -1197,6 +1245,8 @@ int GUARDED_PROG(obi_protocol_http2_grpc_frames, void *, ctx) {
     return 0;
 }
 
+#include <generictracer/protocol_http2_walk.h>
+
 // k_tail_protocol_http2
 SEC("kprobe/http2")
 int GUARDED_PROG(obi_protocol_http2, void *, ctx) {
@@ -1219,6 +1269,14 @@ int GUARDED_PROG(obi_protocol_http2, void *, ctx) {
                sizeof(*g_ctx) - __builtin_offsetof(grpc_frames_ctx_t, has_prev_info));
     g_ctx->args = *args;
     g_ctx->stream.pid_conn = args->pid_conn;
+
+    if (g_bpf_loop_enabled) {
+        if (h2_walk_begin(g_ctx)) {
+            h2_tail_call(ctx, g_ctx, k_tail_protocol_http2_walk);
+        }
+        return 0;
+    }
+
     h2_resume_cut_frame(g_ctx);
 
     preempt_guarded_tail_call(ctx, &jump_table, k_tail_protocol_http2_grpc_frames);

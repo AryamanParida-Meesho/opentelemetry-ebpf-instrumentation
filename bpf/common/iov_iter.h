@@ -80,6 +80,22 @@ static __always_inline const void *iovec_user_buf(const iovec_iter_ctx *ctx) {
     return vec.iov_base;
 }
 
+// What read_iovec_ctx copies only up to k_iovec_max_len bytes of: the user
+// buffer behind a single segment, or the iovec array with its number of segments
+// in segs. NULL for other iterators.
+static __always_inline const void *iovec_source(const iovec_iter_ctx *ctx, u32 *segs) {
+    *segs = 0;
+    const void *user_buf = iovec_user_buf(ctx);
+    if (user_buf) {
+        return user_buf;
+    }
+    if (ctx->iter_type != bpf_core_enum_value(enum iter_type, ITER_IOVEC) || ctx->nr_segs < 2) {
+        return NULL;
+    }
+    *segs = (u32)ctx->nr_segs;
+    return ctx->iov;
+}
+
 static __always_inline int read_iovec_ctx(iovec_iter_ctx *ctx, unsigned char *buf, size_t max_len) {
     if (max_len == 0) {
         return 0;

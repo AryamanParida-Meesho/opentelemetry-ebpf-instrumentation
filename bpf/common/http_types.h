@@ -42,6 +42,15 @@ typedef struct protocol_selector {
 
 #define k_protocol_selector_all ((protocol_selector_t){.http = 1, .http2 = 1, .tcp = 1})
 
+// What is known of a buffer's place in its TCP stream
+enum seq_valid : u8 {
+    k_seq_none = 0,
+    k_seq_exact = 1,
+    // bytes may have been injected into it on the way: the stream then holds
+    // more of them than the buffer, and the next one does not seem to follow
+    k_seq_injected = 2,
+};
+
 typedef struct call_protocol_args {
     pid_connection_info_t pid_conn;
     enum protocol_type protocol_type;
@@ -64,14 +73,18 @@ typedef struct call_protocol_args {
     // header scan reads it, to cover its whole window.
     u64 user_buf;
     u32 user_len;
+    // Where the bytes are when there is no one buffer: the iovec array u_buf
+    // holds a truncated copy of, and how many segments it has, or 0.
+    u32 iov_segs;
+    u64 iov;
     // Where the buffer sits in its TCP stream, for a scan that follows a
     // request across buffers: the bytes the syscall carried, how many of them
     // are readable at u_buf, and the sequence of the first one when seq_valid.
     u32 total_len;
     u32 readable_len;
     u32 seq;
-    u8 seq_valid;
-    u8 _pad3[7];
+    enum seq_valid seq_valid;
+    u8 _pad3[3];
 } call_protocol_args_t;
 
 static __always_inline void read_request_buf(http_info_t *info, const call_protocol_args_t *args) {

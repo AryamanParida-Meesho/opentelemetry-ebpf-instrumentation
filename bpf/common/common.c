@@ -17,6 +17,7 @@
 #include <common/common.h>
 #include <common/event_defs.h>
 #include <common/exception_event.h>
+#include <common/http2_batch.h>
 #include <common/python_exception.h>
 #include <common/ringbuf_types.h>
 #include <common/sampler.h>

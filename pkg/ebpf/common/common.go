@@ -40,7 +40,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
 )
 
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -target $BPF_TARGETS -type protocol_type -type event_type -type http_request_trace_t -type sql_request_trace_t -type http_info_t -type connection_info_t -type http2_grpc_request_t -type tcp_req_t -type kafka_client_req_t -type kafka_go_req_t -type redis_client_req_t -type tcp_large_buffer_t -type otel_span_t -type channel_link_trace_t -type go_auto_span_t -type mongo_go_client_req_t -type dns_req_t -type node_span_event_t -type process_event_t -type pid_namespace_mode -type valid_pids_size -type ringbuf_write_stats_t -type ringbuf_id -type sampler_t -type exception_event_header_t -type exception_runtime -type exception_owner -type pid_info_t -type python_exception_payload_t -type python_exception_flags Bpf ../../../bpf/common/common.c -- -I../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -target $BPF_TARGETS -type protocol_type -type event_type -type http_request_trace_t -type sql_request_trace_t -type http_info_t -type connection_info_t -type http2_grpc_request_t -type http2_batch_t -type http2_batch_item_t -type http2_batch_end_t -type tcp_req_t -type kafka_client_req_t -type kafka_go_req_t -type redis_client_req_t -type tcp_large_buffer_t -type otel_span_t -type channel_link_trace_t -type go_auto_span_t -type mongo_go_client_req_t -type dns_req_t -type node_span_event_t -type process_event_t -type pid_namespace_mode -type valid_pids_size -type ringbuf_write_stats_t -type ringbuf_id -type sampler_t -type exception_event_header_t -type exception_runtime -type exception_owner -type pid_info_t -type python_exception_payload_t -type python_exception_flags Bpf ../../../bpf/common/common.c -- -I../../../bpf
 
 // HTTPRequestTrace contains information from an HTTP request as directly received from the
 // eBPF layer. This contains low-level C structures for accurate binary read from ring buffer.
@@ -99,6 +99,7 @@ const (
 	EventNodeSpan                  = uint8(BpfEventTypeK_eventTypeNodeSpan)               // OTel API manual span from the Node.js span bridge
 	EventTypeKHTTP2RequestHeaders  = uint8(BpfEventTypeK_eventTypeK_http2RequestHeaders)  // Internal request HPACK observation
 	EventTypeKHTTP2ResponseHeaders = uint8(BpfEventTypeK_eventTypeK_http2ResponseHeaders) // Internal response HPACK observation
+	EventTypeKHTTP2Batch           = uint8(BpfEventTypeK_eventTypeK_http2Batch)           // all that one send or read holds of HTTP/2
 	EventTypeNodejsGC              = uint8(BpfEventTypeK_eventTypeNodejsGc)               // Node.js/V8 garbage-collection cycle
 	EventTypeNodejsHeapSpace       = uint8(BpfEventTypeK_eventTypeNodejsHeapSpace)        // Node.js/V8 heap-space sample
 	EventTypePythonRuntimeMetric   = uint8(BpfEventTypeK_eventTypePythonRuntimeMetrics)   // Python GC counters
@@ -338,6 +339,7 @@ type EBPFParseContext struct {
 	protocolDebug               bool
 	h2c                         *lru.Cache[uint64, *h2Connection]
 	h2frames                    h2CaptureFrames
+	h2batch                     h2BatchScratch
 	redisDBCache                *simplelru.LRU[BpfConnectionInfoT, int]
 	couchbaseBucketCache        *simplelru.LRU[BpfConnectionInfoT, CouchbaseBucketInfo]
 	largeBuffers                *expirable.LRU[largeBufferKey, *largebuf.LargeBuffer]
@@ -451,7 +453,7 @@ func NewEBPFParseContext(cfg *config.EBPFTracer, spansChan *msg.Queue[[]request.
 		emitSpans                  func([]request.Span)
 	)
 
-	h2c, _ := lru.New[uint64, *h2Connection](1024 * 10)
+	h2c, _ := lru.NewWithEvict(1024*10, func(_ uint64, conn *h2Connection) { conn.dropStreams() })
 	largeBuffers := expirable.NewLRU[largeBufferKey, *largebuf.LargeBuffer](1024, nil, 5*time.Minute)
 	postgresNamespaces, _ := simplelru.NewLRU[BpfConnectionInfoT, postgresNamespace](4096, nil)
 	mysqlConns, _ := simplelru.NewLRU[BpfConnectionInfoT, mysqlConnInfo](4096, nil)
@@ -686,6 +688,9 @@ func ReadBPFTraceAsSpan(parseCtx *EBPFParseContext, cfg *config.EBPFTracer, reco
 		return finalizeParsedSpan(parseCtx, span, ignore, err)
 	case EventTypeKHTTP2RequestHeaders, EventTypeKHTTP2ResponseHeaders:
 		return request.Span{}, true, ReadHTTP2HeaderEvent(parseCtx, record, filter)
+	case EventTypeKHTTP2Batch:
+		span, ignore, err := ReadHTTP2BatchIntoSpan(parseCtx, record, filter)
+		return finalizeParsedSpan(parseCtx, span, ignore, err)
 	case EventTypeTCP:
 		span, ignore, err := ReadTCPRequestIntoSpan(parseCtx, cfg, record, filter)
 		return finalizeParsedSpan(parseCtx, span, ignore, err)
@@ -885,6 +890,16 @@ func FixupSpec(spec *ebpf.CollectionSpec, overrideKernelVersion bool) {
 		// only the bpf_loop HTTP/1 header scan tail calls it
 		if _, ok := spec.Programs["obi_protocol_http_inherit_tp"]; ok {
 			spec.Programs["obi_protocol_http_inherit_tp"] = dummy
+		}
+
+		// the HTTP/2 walk of a whole send; obi_protocol_http2_grpc_frames reads
+		// the start of it on these kernels
+		for _, name := range []string{
+			"obi_protocol_http2_walk", "obi_protocol_http2_walk_dropped", "obi_protocol_http2_walk_starts",
+		} {
+			if _, ok := spec.Programs[name]; ok {
+				spec.Programs[name] = dummy
+			}
 		}
 	}
 

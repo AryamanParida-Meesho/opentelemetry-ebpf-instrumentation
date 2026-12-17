@@ -9,10 +9,13 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -42,9 +45,20 @@ const (
 const initialHeaderTableSize = 4096
 
 const (
-	maxPendingH2Streams   = 128
+	// minPendingH2Streams is how many unfinished streams any connection may keep.
+	// What it keeps beyond them, up to maxPendingH2Streams, comes out of
+	// h2StreamBudget, which all connections share: streams that never finish, as
+	// cancelled calls don't, then cost a bounded amount of memory.
+	minPendingH2Streams   = 128
+	maxPendingH2Streams   = 8192
 	maxCompletedH2Streams = 128
 )
+
+// h2StreamBudget counts down the streams connections may still keep beyond
+// minPendingH2Streams. A stream takes about 500 bytes.
+var h2StreamBudget atomic.Int64
+
+func init() { h2StreamBudget.Store(32 * 1024) }
 
 const (
 	h2HpackRequestUnreliable  = 0x1
@@ -65,6 +79,8 @@ type h2Connection struct {
 	protocol  Protocol
 	streams   map[uint32]*h2StreamMeta
 	completed map[uint32]struct{}
+	// budgeted is how many of streams were taken from h2StreamBudget
+	budgeted int
 	// last HPACK poisoning generations the kernel reported per direction
 	reqGen  uint8
 	respGen uint8
@@ -1025,16 +1041,58 @@ func hpackGapSince(last *uint8, gen uint8, flagged bool) bool {
 func getOrInitH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
 	stream := h2c.streams[streamID]
 	if stream == nil {
-		// dropping stream bookkeeping leaves the HPACK tables in sync: they only
-		// depend on every header block being decoded in order
-		if len(h2c.streams) >= maxPendingH2Streams {
-			slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
-			clear(h2c.streams)
+		if !h2c.roomForStream() {
+			h2c.dropOldStreams()
 		}
 		stream = &h2StreamMeta{}
 		h2c.streams[streamID] = stream
 	}
 	return stream
+}
+
+// roomForStream reports whether the connection may keep one more stream, and
+// takes it from the shared budget when the connection's own share is used up.
+func (h2c *h2Connection) roomForStream() bool {
+	n := len(h2c.streams)
+	if n < minPendingH2Streams {
+		return true
+	}
+	if n >= maxPendingH2Streams {
+		return false
+	}
+	if h2StreamBudget.Add(-1) < 0 {
+		h2StreamBudget.Add(1)
+		return false
+	}
+	h2c.budgeted++
+	return true
+}
+
+// dropOldStreams forgets the older half of the unfinished streams: stream ids
+// grow, and the calls most likely to finish yet are the latest. The HPACK tables
+// stay in sync, as they only depend on every header block being decoded in order.
+func (h2c *h2Connection) dropOldStreams() {
+	slog.Debug("h2 pending streams overflow", "streams", len(h2c.streams))
+	ids := slices.Sorted(maps.Keys(h2c.streams))
+	for _, id := range ids[:(len(ids)+1)/2] {
+		delete(h2c.streams, id)
+	}
+	h2c.settleBudget()
+}
+
+// dropStreams forgets every stream of a connection that is no longer tracked.
+func (h2c *h2Connection) dropStreams() {
+	clear(h2c.streams)
+	h2c.settleBudget()
+}
+
+// settleBudget gives back what the connection holds of the shared budget beyond
+// what its streams need.
+func (h2c *h2Connection) settleBudget() {
+	if spare := h2c.budgeted - max(len(h2c.streams)-minPendingH2Streams, 0); spare > 0 {
+		h2c.budgeted -= spare
+		h2StreamBudget.Add(int64(spare))
+	}
 }
 
 // h2HeaderCapture is the header block a header event holds: the block the
@@ -1212,6 +1270,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	h2c.completed[event.StreamId] = struct{}{}
 	if stream != nil {
 		delete(h2c.streams, event.StreamId)
+		h2c.settleBudget()
 	}
 
 	var response h2ResponseMeta

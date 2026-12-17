@@ -544,14 +544,17 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
         if (size > 0) {
             if (!ssl) {
                 unsigned char *buf = iovec_memory();
-                // Meesho fork: the request past the copy, for the HTTP/1 Host scan.
-                const void *send_user_buf = NULL;
+                // Meesho fork: the send past the copy, for the HTTP/1 Host scan
+                // and the HTTP/2 frame walk.
+                const void *send_rest = NULL;
+                u32 send_rest_segs = 0;
+                u8 seq_valid = k_seq_exact;
                 if (buf) {
                     const size_t avail = size;
 
                     size = read_msghdr_buf(msg, buf, size);
                     if (size > 0 && (size_t)size < avail) {
-                        send_user_buf = msghdr_user_buf(msg);
+                        send_rest = msghdr_source(msg, &send_rest_segs);
                     }
 
                     // A memory BIO stack reaches the socket from the event
@@ -576,6 +579,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
                         msg_buffer_t *m_buf = bpf_map_lookup_elem(&msg_buffers, &e_key);
                         bpf_dbg_printk("No size, m_buf=%llx", m_buf);
                         if (m_buf) {
+                            seq_valid = k_seq_injected;
                             const u32 cpu_id = bpf_get_smp_processor_id();
                             const bool use_fallback = m_buf->cpu_id != cpu_id;
                             if (use_fallback) {
@@ -651,11 +655,12 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
                             &s_args.p_conn,
                             buf,
                             size,
-                            send_user_buf,
+                            send_rest,
+                            send_rest_segs,
                             (u32)s_args.size,
                             (u32)size,
                             BPF_CORE_READ((struct tcp_sock *)sk, write_seq),
-                            1,
+                            seq_valid,
                             NO_SSL,
                             TCP_SEND,
                             orig_dport,
@@ -1196,7 +1201,8 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
 
     unsigned char *buf = 0;
     bool from_backup = false;
-    const void *user_buf = NULL;
+    const void *rest = NULL;
+    u32 rest_segs = 0;
     const u32 received_len = copied_len;
     if (args) {
         iovec_iter_ctx *iov_ctx = (iovec_iter_ctx *)&args->iovec_ctx;
@@ -1213,7 +1219,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
             if (!copied_len) {
                 bpf_dbg_printk("Not copied anything");
             } else if ((u32)copied_len < received_len) {
-                user_buf = iovec_user_buf(iov_ctx);
+                rest = iovec_source(iov_ctx, &rest_segs);
             }
         }
     }
@@ -1274,11 +1280,12 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
                                                   &info,
                                                   buf,
                                                   copied_len,
-                                                  user_buf,
+                                                  rest,
+                                                  rest_segs,
                                                   received_len,
                                                   readable_len,
                                                   end_seq - received_len,
-                                                  !from_backup,
+                                                  from_backup ? k_seq_none : k_seq_exact,
                                                   NO_SSL,
                                                   TCP_RECV,
                                                   orig_dport,

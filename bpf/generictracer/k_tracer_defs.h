@@ -70,6 +70,8 @@ static __always_inline call_protocol_args_t *make_protocol_args(const pid_connec
     args->u_buf = (u64)u_buf;
     args->user_buf = 0;
     args->user_len = 0;
+    args->iov = 0;
+    args->iov_segs = 0;
     args->total_len = (u32)bytes_len;
     args->readable_len = (u32)bytes_len;
     args->seq = 0;
@@ -89,7 +91,8 @@ static __always_inline call_protocol_args_t *make_protocol_args(const pid_connec
 
 // Hands a buffer to the protocol parsers together with where it sits in its
 // connection's byte stream:
-//   - user_buf: the user buffer u_buf holds a truncated copy of, or NULL;
+//   - rest: what u_buf holds a truncated copy of, or NULL: the user buffer, or
+//     with rest_segs the iovec array of that many segments;
 //   - total_len: the bytes the syscall carried;
 //   - readable_len: the bytes readable at u_buf;
 //   - seq: the TCP sequence of the first byte, when seq_valid.
@@ -98,7 +101,8 @@ static __always_inline void handle_stream_buf_with_connection(void *ctx,
                                                               pid_connection_info_t *pid_conn,
                                                               void *u_buf,
                                                               int bytes_len,
-                                                              const void *user_buf,
+                                                              const void *rest,
+                                                              u32 rest_segs,
                                                               u32 total_len,
                                                               u32 readable_len,
                                                               u32 seq,
@@ -120,9 +124,14 @@ static __always_inline void handle_stream_buf_with_connection(void *ctx,
         return;
     }
 
-    if (user_buf && total_len > (u32)bytes_len) {
-        args->user_buf = (u64)user_buf;
-        args->user_len = total_len;
+    if (rest && total_len > (u32)bytes_len) {
+        if (rest_segs) {
+            args->iov = (u64)rest;
+            args->iov_segs = rest_segs;
+        } else {
+            args->user_buf = (u64)rest;
+            args->user_len = total_len;
+        }
     }
     args->total_len = total_len;
     args->readable_len = readable_len;
@@ -145,6 +154,7 @@ static __always_inline void handle_buf_with_connection(void *ctx,
                                       u_buf,
                                       bytes_len,
                                       NULL,
+                                      0,
                                       (u32)bytes_len,
                                       (u32)bytes_len,
                                       0,
@@ -169,6 +179,7 @@ static __always_inline void handle_backup_buf_with_connection(void *ctx,
                                       backup->buf,
                                       bytes_len,
                                       NULL,
+                                      0,
                                       (u32)bytes_len,
                                       min((u32)bytes_len, (u32)k_backup_buffer_len),
                                       0,

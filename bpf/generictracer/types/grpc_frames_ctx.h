@@ -13,7 +13,7 @@ typedef struct grpc_frames_ctx {
     u8 has_prev_info;
     u8 iterations;
     u8 terminate_search;
-    u8 _pad;
+    u8 walking; // the frames are walked under bpf_loop, see protocol_http2_walk.h
 
     int pos; //FIXME should be size_t equivalent
     int saved_buf_pos;

@@ -56,6 +56,9 @@
     entry(k_tail_protocol_http2_grpc_handle_start_frame_server_huffscan,                           \
           obi_protocol_http2_grpc_handle_start_frame_server_huffscan,                              \
           void *)                                                                                  \
+    entry(k_tail_protocol_http2_walk, obi_protocol_http2_walk, void *)                             \
+    entry(k_tail_protocol_http2_walk_dropped, obi_protocol_http2_walk_dropped, void *)             \
+    entry(k_tail_protocol_http2_walk_starts, obi_protocol_http2_walk_starts, void *)               \
     OBI_JUMP_TABLE_EXTRA_ENTRIES(entry)
 // clang-format on
 
