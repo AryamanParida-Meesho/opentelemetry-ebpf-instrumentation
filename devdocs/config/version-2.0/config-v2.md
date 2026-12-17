@@ -1014,6 +1014,7 @@ Important mapping notes:
 | `filter.network` | `extensions.obi.capture.network.capture.filters.{traces,metrics}` | Fan-out to both signals |
 | `filter.stats` | `extensions.obi.capture.network.stats.filters.{traces,metrics}` | Fan-out to both signals |
 | `internal_metrics.bpf_metric_scrape_interval` | `extensions.obi.daemon.internal_metrics.bpf.scrape_interval` | Move + rename |
+| `internal_metrics.disable_bpf_probe_stats` | `extensions.obi.daemon.internal_metrics.bpf.disable_probe_stats` | Move + rename |
 | `internal_metrics.exporter` | `extensions.obi.daemon.internal_metrics.exporter` | Move |
 | `internal_metrics.prometheus.path` | `extensions.obi.daemon.internal_metrics.prometheus.path` | Move |
 | `internal_metrics.prometheus.port` | `extensions.obi.daemon.internal_metrics.prometheus.port` | Move |

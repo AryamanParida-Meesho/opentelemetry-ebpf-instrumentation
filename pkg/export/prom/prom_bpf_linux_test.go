@@ -78,6 +78,35 @@ func TestBPFStatsRuntimeEnableErrorDoesNotBreakCollectorClose(t *testing.T) {
 	require.NotPanics(t, collector.close)
 }
 
+func TestBPFStatsRuntimeStaysOffWhenInternalMetricsLeaveProbeStatsOut(t *testing.T) {
+	originalEnableStats := enableStats
+	t.Cleanup(func() {
+		enableStats = originalEnableStats
+	})
+
+	var enableCalls atomic.Int32
+	enableStats = func(uint32) (io.Closer, error) {
+		enableCalls.Add(1)
+		return closeFunc(func() error { return nil }), nil
+	}
+
+	ctxInfo := &global.ContextInfo{Metrics: imetrics.NewPrometheusReporter(
+		&imetrics.InternalMetricsConfig{BpfMetricScrapeInterval: time.Hour, DisableBpfProbeStats: true},
+		nil,
+		prometheus.NewRegistry(),
+	)}
+
+	internal := newInternalBPFCollector(ctxInfo, &PrometheusConfig{}, &perapp.GlobalMetricsConfig{})
+	require.Zero(t, enableCalls.Load())
+	require.Empty(t, internal.probeMetrics())
+	require.NotPanics(t, internal.close)
+
+	// the bpf_probe_latency_seconds of the Prometheus exporter is asked for by its own feature
+	exporter := newCollector(ctxInfo, &PrometheusConfig{}, &perapp.GlobalMetricsConfig{}, true)
+	require.Equal(t, int32(1), enableCalls.Load())
+	exporter.close()
+}
+
 func TestBPFStatsRuntimeClosesWhenInstanceEndsBeforeCollectorStarts(t *testing.T) {
 	originalEnableStats := enableStats
 	t.Cleanup(func() {

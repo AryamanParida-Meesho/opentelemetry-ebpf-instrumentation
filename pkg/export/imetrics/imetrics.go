@@ -57,6 +57,17 @@ type InternalMetricsConfig struct {
 	AvoidedServices         AvoidedServicesConfig    `yaml:"avoided_services,omitempty"`
 	Exporter                InternalMetricsExporter  `yaml:"exporter,omitempty" env:"OTEL_EBPF_INTERNAL_METRICS_EXPORTER" validate:"omitempty,oneof=disabled prometheus otel"`
 	BpfMetricScrapeInterval time.Duration            `yaml:"bpf_metric_scrape_interval" env:"OTEL_EBPF_BPF_METRIC_SCRAPE_INTERVAL" validate:"omitempty,gt=0"`
+	// DisableBpfProbeStats leaves out the run count and latency of the BPF probes.
+	// To have them, the kernel reads the clock twice on every run of every BPF
+	// program of the node, other agents' included, in the context of the
+	// applications that run into them. The other BPF metrics do not need it.
+	DisableBpfProbeStats bool `yaml:"disable_bpf_probe_stats" env:"OTEL_EBPF_DISABLE_BPF_PROBE_STATS"`
+}
+
+// BpfProbeStatsSwitch is implemented by the reporters that can do without the
+// run count and latency of the BPF probes.
+type BpfProbeStatsSwitch interface {
+	BpfProbeStatsDisabled() bool
 }
 
 // Reporter of internal metrics

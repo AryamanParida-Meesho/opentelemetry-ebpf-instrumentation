@@ -47,6 +47,7 @@ type InternalMetricsReporter struct {
 	bpfMapEntries                    instrument.Int64Gauge
 	bpfMapMaxEntries                 instrument.Int64Gauge
 	bpfInternalMetricsScrapeInterval time.Duration
+	bpfProbeStatsDisabled            bool
 	informerLag                      instrument.Float64Histogram
 	// used for calculating deltas from an absolute value
 	totalPackets          uint64
@@ -253,6 +254,7 @@ func NewInternalMetricsReporter(ctx context.Context, ctxInfo *global.ContextInfo
 		bpfMapEntries:                    bpfMapEntries,
 		bpfMapMaxEntries:                 bpfMapMaxEntries,
 		bpfInternalMetricsScrapeInterval: internalMetrics.BpfMetricScrapeInterval,
+		bpfProbeStatsDisabled:            internalMetrics.DisableBpfProbeStats,
 		informerLag:                      informerLag,
 		bpfPacketCount:                   bpfPacketCount,
 		bpfIgnoredPacketCount:            bpfIgnoredPacketCount,
@@ -411,6 +413,10 @@ func (p *InternalMetricsReporter) BpfMapMaxEntries(mapID, mapName, mapType strin
 		attribute.String(string(attr.BpfMapName), mapName),
 	}
 	p.bpfMapMaxEntries.Record(p.ctx, int64(maxEntries), sanitizedAttributes(attrs...))
+}
+
+func (p *InternalMetricsReporter) BpfProbeStatsDisabled() bool {
+	return p.bpfProbeStatsDisabled
 }
 
 func (p *InternalMetricsReporter) BpfInternalMetricsScrapeInterval() time.Duration {

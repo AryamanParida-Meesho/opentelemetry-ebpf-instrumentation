@@ -755,6 +755,14 @@
           "default": "disabled",
           "x-env-var": "OTEL_EBPF_BPF_CONTEXT_PROPAGATION"
         },
+        "context_propagation_languages": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "(Meesho fork) restricts context propagation to processes of these languages, by their telemetry.sdk.language name (e.g. \"go\"). Empty propagates for every instrumented process, as upstream does. When set, the socket-level injector enrolls only the listed processes' sockets and never falls back to enrolling every socket on the host.",
+          "x-env-var": "OTEL_EBPF_BPF_CONTEXT_PROPAGATION_LANGUAGES"
+        },
         "couchbase_db_cache_size": {
           "type": "integer",
           "default": 1024,
@@ -812,6 +820,12 @@
           "description": "Optimizes for getting requests information immediately when request response is seen",
           "default": false,
           "x-env-var": "OTEL_EBPF_BPF_HIGH_REQUEST_VOLUME"
+        },
+        "http2_whole_header_blocks": {
+          "type": "boolean",
+          "description": "(Meesho fork) appends every HTTP/2 header block that outgrows the inline capture to its event, up to one 16 KiB frame. On by default. Off, only a connection's first block goes whole: the request side counts what a later cut block hides from the connection's :authority, so the ring buffer carries the inline capture alone for it. That count can name the wrong host on a connection first seen mid-life.",
+          "default": true,
+          "x-env-var": "OTEL_EBPF_BPF_HTTP2_WHOLE_HEADER_BLOCKS"
         },
         "http_request_timeout": {
           "type": "string",
@@ -924,11 +938,25 @@
         "redis_db_cache": {
           "$ref": "#/$defs/RedisDBCacheConfig"
         },
+        "skip_loopback_ports": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array",
+          "description": "(Meesho fork) leaves out connections over the loopback interface to these server ports, on both of their ends and before they reach the events ring buffer. It is for calls that stay inside a pod, such as Envoy's ext_proc calls to a filter process beside it: they are no dependency, and can be as many as the requests themselves. At most 8. The Go-specific probes don't apply it.",
+          "x-env-var": "OTEL_EBPF_BPF_SKIP_LOOPBACK_PORTS"
+        },
         "stats_wakeup_data_bytes": {
           "type": "integer",
           "description": "Specifies the minimum number of bytes that must be available in the stats eBPF ring buffer before waking up the userspace consumer. When 0, every submission wakes up userspace immediately. Higher values reduce wakeup overhead under high traffic at the cost of delivery latency. The value should be well below ring buffer size / flushInterval to avoid event loss.",
           "default": 4096,
           "x-env-var": "OTEL_EBPF_STATS_WAKEUP_DATA_BYTES"
+        },
+        "trace_response_adopt": {
+          "type": "boolean",
+          "description": "(Meesho fork, alias patch) scans HTTP/1 server responses for an app-echoed \"traceresponse\" header and adopts its trace id for the server span, so in-process instrumentation (e.g. the OTel javaagent) and node-level spans agree even when the inbound request carried no traceparent.",
+          "default": false,
+          "x-env-var": "OTEL_EBPF_BPF_TRACE_RESPONSE_ADOPT"
         },
         "track_request_headers": {
           "type": "boolean",
@@ -1057,6 +1085,7 @@
               "*",
               "all",
               "application",
+              "application_api_dependency",
               "application_red",
               "application_runtime",
               "application_service_graph",
@@ -1607,6 +1636,12 @@
           ],
           "x-env-var": "OTEL_EBPF_BPF_METRIC_SCRAPE_INTERVAL"
         },
+        "disable_bpf_probe_stats": {
+          "type": "boolean",
+          "description": "Leaves out the run count and latency of the BPF probes. To have them, the kernel reads the clock twice on every run of every BPF program of the node, other agents' included, in the context of the applications that run into them. The other BPF metrics do not need it.",
+          "default": false,
+          "x-env-var": "OTEL_EBPF_DISABLE_BPF_PROBE_STATS"
+        },
         "exporter": {
           "type": "string",
           "enum": [
@@ -1913,6 +1948,11 @@
     },
     "MapsConfig": {
       "properties": {
+        "events_ringbuf_scale_factor": {
+          "type": "integer",
+          "description": "Scales the events ring buffer, the one every request event goes through, in powers of two on top of GlobalScaleFactor, and leaves every other map as it is: 3 makes the 1 MiB buffer 8 MiB.",
+          "default": 0
+        },
         "global_scale_factor": {
           "type": "integer",
           "description": "Scales map sizes in powers of two:   > 0: grows size (2x per step)   < 0: shrinks size (1/2 per step)   = 0: no change",
@@ -2103,7 +2143,7 @@
         },
         "span_metrics_calls_only": {
           "type": "boolean",
-          "description": "Records the span metrics calls counter and leaves out the span metrics duration histogram.",
+          "description": "Records the span metrics calls counter and leaves out the span metrics duration histogram. It suits deployments that read request rates from span metrics and no latencies, and saves the per-request cost of the histogram.",
           "default": false,
           "x-env-var": "OTEL_EBPF_SPAN_METRICS_CALLS_ONLY"
         },
@@ -2897,6 +2937,63 @@
       "type": "object",
       "description": "Route53MetadataConfig maps A/AAAA records to fully qualified names. Aliases, CNAMEs, and wildcard records are excluded. ECS names take precedence."
     },
+    "RouteCatalogConfig": {
+      "properties": {
+        "env_label": {
+          "type": "string",
+          "description": "Is the pod label holding the service's environment. Default: env. A pod without it reads the catalog's env-independent list.",
+          "x-env-var": "OTEL_EBPF_ROUTES_CATALOG_ENV_LABEL"
+        },
+        "max_hosts": {
+          "type": "integer",
+          "description": "Bounds the hosts whose app is looked up for client spans; calls to more hosts keep the next naming step. Default: 256.",
+          "default": 0,
+          "x-env-var": "OTEL_EBPF_ROUTES_CATALOG_MAX_HOSTS"
+        },
+        "max_routes": {
+          "type": "integer",
+          "description": "Bounds one service's list; a longer list isn't loaded. Default: 5000.",
+          "default": 0,
+          "x-env-var": "OTEL_EBPF_ROUTES_CATALOG_MAX_ROUTES"
+        },
+        "refresh": {
+          "type": "string",
+          "pattern": "^[0-9]+(ms|s|m)$",
+          "description": "Is how often each list is checked for changes. An unchanged list costs one 304. Default: 5m.",
+          "default": "0s",
+          "examples": [
+            "30s",
+            "5m",
+            "1ms"
+          ],
+          "x-env-var": "OTEL_EBPF_ROUTES_CATALOG_REFRESH"
+        },
+        "service_label": {
+          "type": "string",
+          "description": "Is the pod label holding the service name the catalog knows. Default: service.",
+          "x-env-var": "OTEL_EBPF_ROUTES_CATALOG_SERVICE_LABEL"
+        },
+        "timeout": {
+          "type": "string",
+          "pattern": "^[0-9]+(ms|s|m)$",
+          "description": "Bounds one request to the catalog. Default: 5s.",
+          "default": "0s",
+          "examples": [
+            "30s",
+            "5m",
+            "1ms"
+          ],
+          "x-env-var": "OTEL_EBPF_ROUTES_CATALOG_TIMEOUT"
+        },
+        "url": {
+          "type": "string",
+          "description": "Is the address of the route catalog service. Empty turns the lookup off.",
+          "x-env-var": "OTEL_EBPF_ROUTES_CATALOG_URL"
+        }
+      },
+      "type": "object",
+      "description": "RouteCatalogConfig names HTTP spans with the routes each service declares in its own code, read from a route catalog service.  Server spans: OBI asks the catalog for the list of every service running on this node, keyed by the service and env labels of the service's pods, and keeps it only while a process of that service runs here.  Client spans: OBI asks the catalog's host table which app serves each host the node's processes call (in the caller's env), and names the request with that app's list. Only the hosts called from this node are held, at most MaxHosts, and a host no call has gone to for a while is dropped.  A path in the list is named with its route; any other path keeps the next naming step (harvested routes, then the `unmatched` action). Lists are refreshed in the background, so a new deploy's routes are picked up without restarting OBI."
+    },
     "RouteHarvestingConfig": {
       "properties": {
         "java_harvest_delay": {
@@ -2915,6 +3012,10 @@
     },
     "RoutesConfig": {
       "properties": {
+        "catalog": {
+          "$ref": "#/$defs/RouteCatalogConfig",
+          "description": "Reads each service's own routes from a route catalog service and names its server spans with them before harvested routes and the unmatch action."
+        },
         "ignore_mode": {
           "type": "string",
           "enum": [

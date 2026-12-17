@@ -35,6 +35,12 @@ BPF metrics can be collected through either of these paths:
 
 If both paths are active, each path owns a separate collector.
 
+The run count and latency of the probes need the kernel to time every BPF
+program of the node, which costs a little in every application that runs into
+one. `internal_metrics.disable_bpf_probe_stats` leaves them out of the internal
+metrics and keeps the others: the map sizes and the ring buffer writes and
+failures. It does not change the Prometheus BPF collector.
+
 ### Prometheus collector metrics
 
 | Metric | Type | Labels |

@@ -145,6 +145,13 @@ func internalMetricsEnabled(internalMetrics imetrics.Reporter) bool {
 	return internalMetrics.BpfInternalMetricsScrapeInterval() > 0
 }
 
+// probeStatsDisabled tells whether the internal metrics are to leave out those
+// that need the kernel to time every BPF program.
+func probeStatsDisabled(internalMetrics imetrics.Reporter) bool {
+	s, ok := internalMetrics.(imetrics.BpfProbeStatsSwitch)
+	return ok && s.BpfProbeStatsDisabled()
+}
+
 func promMetricsEnabled(cfg *PrometheusConfig, mpCfg *perapp.GlobalMetricsConfig) bool {
 	return cfg.EndpointEnabled() && mpCfg.Features.BPF()
 }
@@ -193,7 +200,11 @@ func newCollector(ctxInfo *global.ContextInfo, cfg *PrometheusConfig, mpCfg *per
 	}
 	c.probeMetrics = c.getProbeMetrics
 	c.mapMetrics = c.getMapMetrics
-	c.closeBPFStats = c.enableBPFStatsRuntime()
+	if !registerProm && probeStatsDisabled(ctxInfo.Metrics) {
+		c.probeMetrics = func() []ProbeMetrics { return nil }
+	} else {
+		c.closeBPFStats = c.enableBPFStatsRuntime()
+	}
 	if registerProm && promMetricsEnabled(cfg, mpCfg) {
 		// Register the collector
 		c.promConnect.Register(cfg.Port, cfg.Path, c)

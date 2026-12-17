@@ -47,6 +47,7 @@ type PrometheusReporter struct {
 	bpfMapEntries                    *prometheus.GaugeVec
 	bpfMapMaxEntries                 *prometheus.GaugeVec
 	bpfInternalMetricsScrapeInterval time.Duration
+	bpfProbeStatsDisabled            bool
 	informerLag                      prometheus.Histogram
 
 	// used for calculating deltas from an absolute value
@@ -135,6 +136,7 @@ func NewPrometheusReporter(cfg *InternalMetricsConfig, manager *connector.Promet
 			Help: "Maximum number of entries in the BPF maps",
 		}, []string{attr.BpfMapID.Prom(), attr.BpfMapName.Prom(), attr.BpfMapType.Prom()}),
 		bpfInternalMetricsScrapeInterval: cfg.BpfMetricScrapeInterval,
+		bpfProbeStatsDisabled:            cfg.DisableBpfProbeStats,
 		informerLag: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name: internalNames.KubeCacheForwardLag.Prom,
 			Help: "How long, in seconds, it takes since a Kubernetes event happens until it is forwarded to the subscribers",
@@ -281,6 +283,10 @@ func (p *PrometheusReporter) BpfMapEntries(mapID, mapName, mapType string, entri
 
 func (p *PrometheusReporter) BpfMapMaxEntries(mapID, mapName, mapType string, maxEntries int) {
 	p.bpfMapMaxEntries.WithLabelValues(mapID, mapName, mapType).Set(float64(maxEntries))
+}
+
+func (p *PrometheusReporter) BpfProbeStatsDisabled() bool {
+	return p.bpfProbeStatsDisabled
 }
 
 func (p *PrometheusReporter) BpfInternalMetricsScrapeInterval() time.Duration {
