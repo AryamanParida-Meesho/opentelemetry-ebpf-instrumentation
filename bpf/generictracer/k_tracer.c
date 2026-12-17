@@ -1511,13 +1511,6 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
         return 0;
     }
 
-    // We want the full response (or most of it) to be able to parse HTTP headers/body.
-    // Avoid processing 0 or 1 byte packets (eg. AWS api's response to PUT requests) as
-    // they would end the request tracking prematurely.
-    if (copied_len <= 1) {
-        return 0;
-    }
-
     // copied_seq is where this read ended in the stream.
     const u32 seq = BPF_CORE_READ((struct tcp_sock *)sock_ptr, copied_seq) - (u32)copied_len;
     const bool parsed = parse_sock_info((struct sock *)sock_ptr, &info.conn);
@@ -1525,15 +1518,27 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
     sort_connection_info(&info.conn);
     info.pid = pid_from_pid_tgid(id);
     if (args && parsed &&
-        (return_recvmsg_h2(ctx, args, &info, orig_dport, sock_ptr, id, seq, (u32)copied_len) ||
-         handle_resp(ctx,
-                     id,
-                     (iovec_iter_ctx *)&args->iovec_ctx,
-                     &info,
-                     (u32)copied_len,
-                     TCP_RECV,
-                     orig_dport,
-                     sock_ptr))) {
+        return_recvmsg_h2(ctx, args, &info, orig_dport, sock_ptr, id, seq, (u32)copied_len)) {
+        return 0;
+    }
+
+    // We want the full response (or most of it) to be able to parse HTTP headers/body.
+    // Avoid processing 0 or 1 byte packets (eg. AWS api's response to PUT requests) as
+    // they would end the request tracking prematurely. The walk above must not miss one:
+    // the read after it would not follow the last it saw.
+    if (copied_len <= 1) {
+        return 0;
+    }
+
+    if (args && parsed &&
+        handle_resp(ctx,
+                    id,
+                    (iovec_iter_ctx *)&args->iovec_ctx,
+                    &info,
+                    (u32)copied_len,
+                    TCP_RECV,
+                    orig_dport,
+                    sock_ptr)) {
         return 0;
     }
 
