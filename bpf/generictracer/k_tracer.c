@@ -63,6 +63,11 @@
 
 SCRATCH_MEM_TYPED(backup_buffer, backup_buffer_t)
 
+// Set for good once a probe could not read a buffer and left it to the socket
+// filter (sock_filter_buffers, unreadable_buffer_ports). Until then the filter
+// has only the start of HTTP/1 requests to look for.
+u32 sock_captures_wanted = 0;
+
 // Used by accept to grab the sock details
 SEC("kprobe/security_socket_accept")
 int BPF_KPROBE_GUARDED(obi_kprobe_security_socket_accept,
@@ -498,6 +503,23 @@ static __always_inline bool is_skipped_sock(struct sock *sk) {
     return parse_sock_info(sk, &conn) && is_skipped_loopback(g_skip_loopback_ports, &conn);
 }
 
+// The addresses of both functions, 0 where the kernel does not show them.
+volatile const u64 g_tcp_sendmsg_addr = 0;
+volatile const u64 g_tcp_recvmsg_addr = 0;
+
+// Whether tcp_sendmsg carries the writes of sk, so that its probe sees them. Not
+// those of a socket in a sockmap, or with kernel TLS: they have their own.
+static __always_inline bool sends_by_tcp_sendmsg(struct sock *sk) {
+    return g_tcp_sendmsg_addr &&
+           (u64)BPF_CORE_READ(sk, __sk_common.skc_prot, sendmsg) == g_tcp_sendmsg_addr;
+}
+
+// The same for the reads of sk and tcp_recvmsg.
+static __always_inline bool receives_by_tcp_recvmsg(struct sock *sk) {
+    return g_tcp_recvmsg_addr &&
+           (u64)BPF_CORE_READ(sk, __sk_common.skc_prot, recvmsg) == g_tcp_recvmsg_addr;
+}
+
 // off the stack, which the tcp_sendmsg probe has none left of
 SCRATCH_MEM_SIZED(h2_send_iter, sizeof(iovec_iter_ctx))
 
@@ -664,6 +686,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
                         // kernel bvec. We inform the socket filter that it needs to capture
                         // the buffer for us by storing into the backup buffers map, and
                         // then the return probe on send_msg will finish the work.
+                        sock_captures_wanted = 1;
                         backup_buffer_t backup_buf = {0};
                         bpf_map_update_elem(
                             &sock_filter_buffers, &s_args.p_conn.conn, &backup_buf, BPF_ANY);
@@ -728,6 +751,10 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
 // happens on certain kernels if sk_msg is attached.
 SEC("kprobe/tcp_rate_check_app_limited")
 int BPF_KPROBE_GUARDED(obi_kprobe_tcp_rate_check_app_limited, struct sock *sk) {
+    if (sends_by_tcp_sendmsg(sk)) {
+        return 0;
+    }
+
     const u64 id = bpf_get_current_pid_tgid();
 
     if (!valid_pid(id)) {
@@ -1078,14 +1105,18 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sock_recvmsg,
     (void)ctx;
     (void)flags;
 
+    struct sock *sk = 0;
+    BPF_CORE_READ_INTO(&sk, sock, sk);
+    // tcp_recvmsg and its probes follow
+    if (sk && receives_by_tcp_recvmsg(sk)) {
+        return 0;
+    }
+
     const u64 id = bpf_get_current_pid_tgid();
 
     if (!valid_pid(id)) {
         return 0;
     }
-
-    struct sock *sk = 0;
-    BPF_CORE_READ_INTO(&sk, sock, sk);
 
     bpf_dbg_printk("=== kprobe/sock_recvmsg sock=%llx, socket=%llx ===", sk, sock);
     if (sk && is_skipped_sock(sk)) {
@@ -1110,10 +1141,7 @@ int BPF_KRETPROBE_GUARDED(obi_kretprobe_sock_recvmsg, int copied_len) {
 
     const u64 id = bpf_get_current_pid_tgid();
 
-    if (!valid_pid(id)) {
-        return 0;
-    }
-
+    // only a watched process has them
     recv_args_t *args = bpf_map_lookup_elem(&active_recv_args, &id);
 
     bpf_dbg_printk(
@@ -1193,6 +1221,7 @@ done:
 
 static __always_inline void mark_port_unreadable(u16 port) {
     if (port > 0) {
+        sock_captures_wanted = 1;
         bpf_map_update_elem(&unreadable_buffer_ports, &port, &(bool){true}, BPF_ANY);
     }
 }
@@ -1604,6 +1633,15 @@ int GUARDED_PROG(obi_socket_flt_buf, struct __sk_buff *, skb) {
 
     return 0;
 }
+// Whether a packet starts an HTTP/1 request. Reads as obi_socket_flt_buf does.
+static __always_inline bool starts_http_request(struct __sk_buff *skb, const protocol_info_t *tcp) {
+    unsigned char buf[MIN_HTTP_SIZE] = {0};
+    bpf_skb_load_bytes(skb, tcp->hdr_len, (void *)buf, sizeof(buf));
+    u8 packet_type = 0;
+    return is_http(buf, skb->len - tcp->hdr_len, &packet_type) &&
+           packet_type == PACKET_TYPE_REQUEST;
+}
+
 SEC("socket/http_filter")
 int GUARDED_PROG(obi_socket__http_filter, struct __sk_buff *, skb) {
     protocol_info_t tcp = {};
@@ -1622,6 +1660,10 @@ int GUARDED_PROG(obi_socket__http_filter, struct __sk_buff *, skb) {
 
     // ignore empty packets, unless it's TCP FIN or TCP RST
     if (!tcp_close(&tcp) && tcp_empty(&tcp, skb)) {
+        return 0;
+    }
+
+    if (!sock_captures_wanted && !starts_http_request(skb, &tcp)) {
         return 0;
     }
 

@@ -275,6 +275,12 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	// gates the bpf_loop paths; unset it defaults to false and const-DCE drops them
 	m["g_bpf_loop_enabled"] = ebpfcommon.SupportsEBPFLoops(p.log, p.cfg.EBPF.OverrideBPFLoopEnabled)
 
+	// lets the probes that repeat the work of those on tcp_sendmsg and tcp_recvmsg
+	// leave when these see the same socket
+	symbols := ebpfcommon.KernelFunctions(p.log, "tcp_sendmsg", "tcp_recvmsg")
+	m["g_tcp_sendmsg_addr"] = symbols["tcp_sendmsg"]
+	m["g_tcp_recvmsg_addr"] = symbols["tcp_recvmsg"]
+
 	m["http_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.HTTP
 	m["tcp_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.TCP
 	m["mysql_max_captured_bytes"] = p.cfg.EBPF.BufferSizes.MySQL
