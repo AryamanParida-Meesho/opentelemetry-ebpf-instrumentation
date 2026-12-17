@@ -30,8 +30,13 @@ static __always_inline u8 h2_flow_index(const pid_connection_info_t *pid_conn,
 
 // Tells the place of len bytes from TCP sequence seq on, before any is read. Those
 // inside a body are behind the connection after this: the caller is done with them.
-static __always_inline enum h2_place h2_flow_enter(
-    const pid_connection_info_t *pid_conn, u8 direction, u16 orig_dport, u32 seq, u32 len) {
+// Hands over the connection when there is something to walk.
+static __always_inline enum h2_place h2_flow_enter(const pid_connection_info_t *pid_conn,
+                                                   u8 direction,
+                                                   u16 orig_dport,
+                                                   u32 seq,
+                                                   u32 len,
+                                                   http2_conn_info_data_t **walk) {
     if (!g_bpf_loop_enabled) {
         return k_h2_place_unknown;
     }
@@ -44,6 +49,7 @@ static __always_inline enum h2_place h2_flow_enter(
         return k_h2_place_unknown;
     }
     if (flow->cut || len > flow->skip) {
+        *walk = conn;
         return k_h2_place_frames;
     }
     flow->next_seq = seq + len;

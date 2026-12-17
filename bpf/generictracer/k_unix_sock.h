@@ -154,13 +154,13 @@ int BPF_KPROBE_GUARDED(obi_kprobe_unix_stream_recvmsg,
     struct iov_iter___dummy *iov_iter = (struct iov_iter___dummy *)&msg->msg_iter;
     get_iovec_ctx((iovec_iter_ctx *)&args.iovec_ctx, iov_iter);
 
-    bpf_map_update_elem(&active_recv_args, &id, &args, BPF_ANY);
+    save_recv_args(id, &args);
 
     return 0;
 }
 
 static __always_inline int return_unix_recvmsg(void *ctx, u64 id, int copied_len) {
-    recv_args_t *args = (recv_args_t *)bpf_map_lookup_elem(&active_recv_args, &id);
+    recv_args_t *args = recv_args_of(id);
 
     bpf_dbg_printk(
         "=== return unix recvmsg id=%d args=%llx copied_len %d ===", id, args, copied_len);
@@ -173,14 +173,14 @@ static __always_inline int return_unix_recvmsg(void *ctx, u64 id, int copied_len
 
     if (!iov_ctx->iov && !iov_ctx->ubuf) {
         bpf_dbg_printk("iovec_ptr found in kprobe is NULL, ignoring this tcp_recvmsg");
-        bpf_map_delete_elem(&active_recv_args, &id);
+        drop_recv_args(id);
 
         return 0;
     }
 
     unsigned char *buf = iovec_memory();
     if (!buf) {
-        bpf_map_delete_elem(&active_recv_args, &id);
+        drop_recv_args(id);
         return 0;
     }
 
@@ -206,7 +206,7 @@ static __always_inline int return_unix_recvmsg(void *ctx, u64 id, int copied_len
 
     pid_connection_info_for_inode(id, &p_conn, inode_number, peer_inode_number);
 
-    bpf_map_delete_elem(&active_recv_args, &id);
+    drop_recv_args(id);
 
     if (read_len) {
         // doesn't return must be logically last statement

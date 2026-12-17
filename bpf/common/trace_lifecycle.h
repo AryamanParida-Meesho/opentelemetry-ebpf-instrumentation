@@ -130,7 +130,9 @@ static __always_inline u8 find_trace_for_server_request(connection_info_t *conn,
     return found_tp;
 }
 
-static __always_inline void server_or_client_trace(const u8 type,
+// Returns false when it kept a server request out of server_traces, for another
+// one open on the same thread.
+static __always_inline bool server_or_client_trace(const u8 type,
                                                    connection_info_t *conn,
                                                    lw_thread_t lw_thread,
                                                    tp_info_pid_t *tp_p,
@@ -169,7 +171,7 @@ static __always_inline void server_or_client_trace(const u8 type,
             !existing->response_sent) {
             existing->valid = 0;
             bpf_dbg_printk("Found conflicting thread server span, marking it invalid.");
-            return;
+            return false;
         }
 
         bpf_dbg_printk(
@@ -217,4 +219,5 @@ static __always_inline void server_or_client_trace(const u8 type,
             }
         }
     }
+    return true;
 }

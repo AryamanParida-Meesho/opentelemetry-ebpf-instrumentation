@@ -533,7 +533,8 @@ static __always_inline bool sendmsg_h2(void *ctx,
                                        struct sock *sk,
                                        u32 size) {
     const u32 seq = BPF_CORE_READ((struct tcp_sock *)sk, write_seq);
-    const enum h2_place place = h2_flow_enter(p_conn, TCP_SEND, orig_dport, seq, size);
+    http2_conn_info_data_t *conn = NULL;
+    const enum h2_place place = h2_flow_enter(p_conn, TCP_SEND, orig_dport, seq, size, &conn);
     if (place == k_h2_place_unknown) {
         return false;
     }
@@ -552,7 +553,7 @@ static __always_inline bool sendmsg_h2(void *ctx,
     if (!src) {
         return false;
     }
-    handle_h2_frames(ctx, p_conn, src, segs, size, seq, TCP_SEND, orig_dport, sk);
+    h2_walk_frames(ctx, conn, p_conn, src, segs, size, seq, TCP_SEND, orig_dport, sk);
     return true;
 }
 
@@ -858,24 +859,22 @@ int BPF_KRETPROBE_GUARDED(obi_kretprobe_tcp_sendmsg, int sent_len) {
     (void)ctx;
     const u64 id = bpf_get_current_pid_tgid();
 
-    if (!valid_pid(id)) {
-        return 0;
-    }
-
     bpf_dbg_printk("=== kretprobe/tcp_sendmsg id=%d, sent_len=%d ===", id, sent_len);
 
+    // only the send of a watched process has them
     send_args_t *s_args = bpf_map_lookup_elem(&active_send_args, &id);
-    if (s_args) {
-        if (sent_len > 0) {
-            update_http_sent_len(&s_args->p_conn, sent_len);
-        }
-        if (sent_len <
-            MIN_HTTP_SIZE) { // Sometimes app servers don't send close, but small responses back
-            finish_possible_delayed_http_request(&s_args->p_conn);
-        }
-
-        flush_backup_send_buffer(ctx, id, s_args);
+    if (!s_args) {
+        return 0;
     }
+    if (sent_len > 0) {
+        update_http_sent_len(&s_args->p_conn, sent_len);
+    }
+    if (sent_len <
+        MIN_HTTP_SIZE) { // Sometimes app servers don't send close, but small responses back
+        finish_possible_delayed_http_request(&s_args->p_conn);
+    }
+
+    flush_backup_send_buffer(ctx, id, s_args);
 
     bpf_map_delete_elem(&active_send_args, &id);
     return 0;
@@ -1057,7 +1056,7 @@ static __always_inline void setup_recvmsg(u64 id, struct sock *sk, struct msghdr
     struct iov_iter___dummy *iov_iter = (struct iov_iter___dummy *)&msg->msg_iter;
     get_iovec_ctx((iovec_iter_ctx *)&args.iovec_ctx, iov_iter);
 
-    bpf_map_update_elem(&active_recv_args, &id, &args, BPF_ANY);
+    save_recv_args(id, &args);
 }
 
 //int tcp_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags, int *addr_len)
@@ -1083,7 +1082,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_recvmsg,
 
     if (is_skipped_sock(sk)) {
         // the return probe must not find another socket's arguments
-        bpf_map_delete_elem(&active_recv_args, &id);
+        drop_recv_args(id);
         return 0;
     }
 
@@ -1120,7 +1119,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sock_recvmsg,
 
     bpf_dbg_printk("=== kprobe/sock_recvmsg sock=%llx, socket=%llx ===", sk, sock);
     if (sk && is_skipped_sock(sk)) {
-        bpf_map_delete_elem(&active_recv_args, &id);
+        drop_recv_args(id);
         return 0;
     }
     if (sk) {
@@ -1142,7 +1141,7 @@ int BPF_KRETPROBE_GUARDED(obi_kretprobe_sock_recvmsg, int copied_len) {
     const u64 id = bpf_get_current_pid_tgid();
 
     // only a watched process has them
-    recv_args_t *args = bpf_map_lookup_elem(&active_recv_args, &id);
+    recv_args_t *args = recv_args_of(id);
 
     bpf_dbg_printk(
         "=== kretprobe/sock_recvmsg id=%d, args=%llx, copied_len=%d ===", id, args, copied_len);
@@ -1214,7 +1213,7 @@ int BPF_KRETPROBE_GUARDED(obi_kretprobe_sock_recvmsg, int copied_len) {
     }
 
 done:
-    bpf_map_delete_elem(&active_recv_args, &id);
+    drop_recv_args(id);
 
     return 0;
 }
@@ -1229,11 +1228,10 @@ static __always_inline void mark_port_unreadable(u16 port) {
 // A read of an HTTP/2 connection whose frames are followed. Returns true when
 // nothing is left to do for it.
 static __always_inline bool return_recvmsg_h2(void *ctx,
-                                              const recv_args_t *args,
+                                              recv_args_t *args,
                                               const pid_connection_info_t *info,
                                               u16 orig_dport,
                                               struct sock *sk,
-                                              u64 id,
                                               u32 seq,
                                               u32 copied_len) {
     u32 segs = 0;
@@ -1241,19 +1239,20 @@ static __always_inline bool return_recvmsg_h2(void *ctx,
     if (!src) {
         return false;
     }
-    const enum h2_place place = h2_flow_enter(info, TCP_RECV, orig_dport, seq, copied_len);
+    http2_conn_info_data_t *conn = NULL;
+    const enum h2_place place = h2_flow_enter(info, TCP_RECV, orig_dport, seq, copied_len, &conn);
     if (place == k_h2_place_unknown) {
         return false;
     }
-    bpf_map_delete_elem(&active_recv_args, &id);
+    args->sock_ptr = 0; // the read is done with them
     if (place == k_h2_place_frames) {
-        handle_h2_frames(ctx, info, src, segs, copied_len, seq, TCP_RECV, orig_dport, sk);
+        h2_walk_frames(ctx, conn, info, src, segs, copied_len, seq, TCP_RECV, orig_dport, sk);
     }
     return true;
 }
 
 static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 id, int copied_len) {
-    recv_args_t *args = bpf_map_lookup_elem(&active_recv_args, &id);
+    recv_args_t *args = recv_args_of(id);
 
     bpf_dbg_printk("id=%d, args=%llx, copied_len=%d", id, args, copied_len);
 
@@ -1277,7 +1276,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
         // read that brought them has done it.
         if (!in_sock && receives_by_tcp_recvmsg(sock_ptr) &&
             BPF_CORE_READ((struct tcp_sock *)sock_ptr, bytes_received) > 0) {
-            bpf_map_delete_elem(&active_recv_args, &id);
+            args->sock_ptr = 0;
             return 0;
         }
         if (parse_sock_info((struct sock *)sock_ptr, &info.conn)) {
@@ -1308,7 +1307,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
     sort_connection_info(&info.conn);
     info.pid = pid_from_pid_tgid(id);
     if (args && parsed &&
-        return_recvmsg_h2(ctx, args, &info, orig_dport, sock_ptr, id, seq, (u32)copied_len)) {
+        return_recvmsg_h2(ctx, args, &info, orig_dport, sock_ptr, seq, (u32)copied_len)) {
         return 0;
     }
 
@@ -1377,7 +1376,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
             bpf_dbg_printk("buf=[%llx], copied_len=%d", buf, copied_len);
 
             if (buf && copied_len) {
-                bpf_map_delete_elem(&active_recv_args, &id);
+                drop_recv_args(id);
 
                 // Meesho fork: the socket filter's capture is neither the whole
                 // read nor known to follow the previous one.
@@ -1405,7 +1404,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
     }
 
 done:
-    bpf_map_delete_elem(&active_recv_args, &id);
+    drop_recv_args(id);
 
     return 0;
 }

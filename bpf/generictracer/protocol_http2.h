@@ -328,20 +328,23 @@ static __always_inline void http2_grpc_start_finalize_server(http2_conn_stream_t
     h2g_info->tp = tp_p->tp;
 
     set_trace_info_for_connection(&h2g_info->conn_info, TRACE_TYPE_SERVER, tp_p);
-    server_or_client_trace(k_event_type_http_request,
-                           &h2g_info->conn_info,
-                           k_lw_thread_none,
-                           tp_p,
-                           ssl,
-                           orig_dport,
-                           0,
-                           BPF_ANY);
+    const bool stored = server_or_client_trace(k_event_type_http_request,
+                                               &h2g_info->conn_info,
+                                               k_lw_thread_none,
+                                               tp_p,
+                                               ssl,
+                                               orig_dport,
+                                               0,
+                                               BPF_ANY);
 
-    trace_key_t t_key = {0};
-    task_tid(&t_key.p_key);
-    java_vt_translate_tid(&t_key.p_key);
-    t_key.extra_id = extra_runtime_id();
-    bpf_map_update_elem(&server_traces, &t_key, tp_p, BPF_ANY);
+    if (!stored) {
+        // of two requests open on one thread, the later one is the parent here
+        trace_key_t t_key = {0};
+        task_tid(&t_key.p_key);
+        java_vt_translate_tid(&t_key.p_key);
+        t_key.extra_id = extra_runtime_id();
+        bpf_map_update_elem(&server_traces, &t_key, tp_p, BPF_ANY);
+    }
 
     if (bpf_map_update_elem(&ongoing_http2_grpc, s_key, h2g_info, BPF_ANY) == 0 &&
         http_server_index_enabled()) {
@@ -1271,7 +1274,8 @@ int GUARDED_PROG(obi_protocol_http2, void *, ctx) {
     g_ctx->stream.pid_conn = args->pid_conn;
 
     if (g_bpf_loop_enabled) {
-        if (h2_walk_begin(g_ctx)) {
+        if (h2_walk_begin(
+                g_ctx, bpf_map_lookup_elem(&ongoing_http2_connections, &args->pid_conn))) {
             h2_tail_call(ctx, g_ctx, k_tail_protocol_http2_walk);
         }
         return 0;

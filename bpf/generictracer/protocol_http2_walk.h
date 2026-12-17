@@ -373,10 +373,9 @@ static __always_inline u32 h2_walk_take_cut(const grpc_frames_ctx_t *g_ctx, h2_w
 
 // Finds the bytes of this send or read and the state they continue from.
 // Returns false when there is nothing to walk.
-static __always_inline bool h2_walk_begin(grpc_frames_ctx_t *g_ctx) {
+static __always_inline bool h2_walk_begin(grpc_frames_ctx_t *g_ctx, http2_conn_info_data_t *conn) {
     const call_protocol_args_t *args = &g_ctx->args;
     h2_walk_t *w = h2_walk_state();
-    http2_conn_info_data_t *conn = bpf_map_lookup_elem(&ongoing_http2_connections, &args->pid_conn);
     if (!w || !conn) {
         return false;
     }
@@ -486,9 +485,10 @@ h2_walk_keep_cut(const grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *me
 
 // The bytes end here: settles what they leave open, for the next call.
 static __always_inline void
-h2_walk_finish(grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *mem) {
-    http2_conn_info_data_t *conn =
-        bpf_map_lookup_elem(&ongoing_http2_connections, &g_ctx->args.pid_conn);
+h2_walk_finish(grpc_frames_ctx_t *g_ctx,
+               h2_walk_t *w,
+               unsigned char *mem,
+               http2_conn_info_data_t *conn) {
     if (!conn) {
         w->left = 0;
         return;
@@ -536,8 +536,10 @@ h2_walk_finish(grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *mem) {
 }
 
 // Sends the batch. Returns whether the ring buffer took it.
-static __always_inline bool
-h2_walk_send_batch(grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *mem) {
+static __always_inline bool h2_walk_send_batch(const grpc_frames_ctx_t *g_ctx,
+                                               const h2_walk_t *w,
+                                               unsigned char *mem,
+                                               http2_conn_info_data_t *conn) {
     http2_batch_t *batch = (http2_batch_t *)mem;
     bpf_memset(batch, 0, sizeof(*batch));
     batch->flags = k_event_type_k_http2_batch;
@@ -545,8 +547,6 @@ h2_walk_send_batch(grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *mem) {
     task_pid(&batch->pid);
     batch->len = w->used - sizeof(*batch);
 
-    http2_conn_info_data_t *conn =
-        bpf_map_lookup_elem(&ongoing_http2_connections, &g_ctx->args.pid_conn);
     if (conn) {
         batch->new_conn_id = conn->id;
         batch->hpack_flags = ((conn->req_hpack_poisoned != 0) * h2_hpack_req_unreliable) |
@@ -629,11 +629,13 @@ int GUARDED_PROG(obi_protocol_http2_walk, void *, ctx) {
     if (!w->bad && !w->paused && w->left && w->item) {
         w->bad = 1; // out of steps inside a block
     }
+    http2_conn_info_data_t *conn =
+        bpf_map_lookup_elem(&ongoing_http2_connections, &g_ctx->args.pid_conn);
     if (w->bad || (!w->left && w->mode != k_h2_walk_mode_frame)) {
-        h2_walk_finish(g_ctx, w, mem);
+        h2_walk_finish(g_ctx, w, mem, conn);
     }
 
-    if (w->used > sizeof(http2_batch_t) && !h2_walk_send_batch(g_ctx, w, mem)) {
+    if (w->used > sizeof(http2_batch_t) && !h2_walk_send_batch(g_ctx, w, mem, conn)) {
         preempt_guarded_tail_call(ctx, &jump_table, k_tail_protocol_http2_walk_dropped);
         w->poison |= h2_hpack_req_unreliable | h2_hpack_resp_unreliable;
     }
@@ -756,4 +758,57 @@ int GUARDED_PROG(obi_protocol_http2_walk_starts, void *, ctx) {
     bpf_loop(k_h2_walk_starts_max, h2_walk_start_step, NULL, 0);
     h2_walk_resume(ctx, g_ctx);
     return 0;
+}
+
+// Walks the frames of a send or read that h2_flow_enter placed, where the bytes
+// are: nothing is copied, and no parser asked what they are.
+static __always_inline void h2_walk_frames(void *ctx,
+                                           http2_conn_info_data_t *conn,
+                                           const pid_connection_info_t *pid_conn,
+                                           const void *src,
+                                           u32 segs,
+                                           u32 len,
+                                           u32 seq,
+                                           u8 direction,
+                                           u16 orig_dport,
+                                           struct sock *sk) {
+    grpc_frames_ctx_t *g_ctx = grpc_ctx();
+    if (!g_ctx) {
+        return;
+    }
+    g_ctx->has_prev_info = 0;
+    g_ctx->terminate_search = 0;
+    g_ctx->pos = 0;
+    g_ctx->saved_buf_pos = 0;
+    g_ctx->saved_stream_id = 0;
+    g_ctx->stream.pid_conn = *pid_conn;
+
+    call_protocol_args_t *args = &g_ctx->args;
+    args->pid_conn = *pid_conn;
+    args->protocol_type = k_protocol_type_unknown;
+    args->ssl = NO_SSL;
+    args->direction = direction;
+    args->packet_type = 0;
+    args->protocols = k_protocol_selector_all;
+    args->skip_tp_parsing = 0;
+    args->use_bpf_loop = 0;
+    args->wire_tp_found = 0;
+    args->bytes_len = (int)len;
+    args->orig_dport = orig_dport;
+    args->u_buf = 0;
+    args->self_ref_parent_id = 0;
+    args->sock_ptr = (u64)sk;
+    args->lw_thread = k_lw_thread_none;
+    args->user_buf = segs ? 0 : (u64)src;
+    args->user_len = len;
+    args->iov_segs = segs;
+    args->iov = segs ? (u64)src : 0;
+    args->total_len = len;
+    args->readable_len = len;
+    args->seq = seq;
+    args->seq_valid = k_seq_exact;
+
+    if (h2_walk_begin(g_ctx, conn)) {
+        h2_tail_call(ctx, g_ctx, k_tail_protocol_http2_walk);
+    }
 }
