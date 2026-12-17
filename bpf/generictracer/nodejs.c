@@ -25,6 +25,7 @@
 #include <maps/fd_to_connection.h>
 #include <maps/node_manual_ctx_shadow.h>
 #include <maps/nodejs_fd_map.h>
+#include <maps/process_uses.h>
 
 #include <pid/pid.h>
 
@@ -300,6 +301,7 @@ static __always_inline int handle_manual_ctx(const char *path, const u64 pid_tgi
         } else if (live) {
             base = *live;
         }
+        note_process_use(k_uses_nodejs);
         bpf_map_update_elem(&node_manual_ctx_shadow, &pid_tgid, &base, BPF_ANY);
         shadow = bpf_map_lookup_elem(&node_manual_ctx_shadow, &pid_tgid);
         if (!shadow) {
@@ -654,6 +656,7 @@ static __always_inline int handle_fd_correlation(char *buf, const u64 pid_tgid) 
 
     const u64 key = (pid_tgid << 32) | fd2;
 
+    note_process_use(k_uses_nodejs);
     bpf_map_update_elem(&nodejs_fd_map, &key, &fd1, BPF_ANY);
 
     return 0;

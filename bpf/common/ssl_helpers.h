@@ -16,6 +16,7 @@
 #include <maps/active_ssl_connections.h>
 #include <maps/active_ssl_read_args.h>
 #include <maps/active_ssl_write_args.h>
+#include <maps/process_uses.h>
 #include <maps/ssl_to_conn.h>
 
 static __always_inline void set_active_ssl_connection(ssl_pid_connection_info_t *ssl_conn,
@@ -25,6 +26,7 @@ static __always_inline void set_active_ssl_connection(ssl_pid_connection_info_t 
 
     const pid_ptr_key_t ssl_key = pid_ptr_key(ssl_conn->p_conn.pid, ssl);
 
+    note_process_use(k_uses_tls);
     bpf_map_update_elem(&active_ssl_connections, &ssl_conn->p_conn, &ssl, BPF_ANY);
     bpf_map_update_elem(&ssl_to_conn, &ssl_key, ssl_conn, BPF_ANY);
 }
@@ -37,6 +39,10 @@ static __always_inline ssl_pid_connection_info_t *lookup_ssl_conn(u32 pid, void 
 
 static __always_inline void *unconnected_ssl_from_args(u64 id, u8 direction) {
     ssl_args_t *ssl_args = 0;
+
+    if (!process_uses_any(k_uses_tls)) {
+        return 0;
+    }
 
     // Checks if it's sandwitched between read or write uprobe/uretprobe
     if (direction == TCP_RECV) {

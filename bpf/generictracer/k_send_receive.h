@@ -14,6 +14,7 @@
 
 #include <generictracer/maps/active_send_args.h>
 #include <generictracer/maps/active_send_sock_args.h>
+#include <maps/process_uses.h>
 
 #include <logger/bpf_dbg.h>
 
@@ -27,6 +28,10 @@ static __always_inline u8 same_direction(pid_connection_info_t *p_conn, u8 direc
 }
 
 static __always_inline void ensure_sent_event(u64 id, u64 *sock_p, u8 direction) {
+    if (!process_uses_any(k_uses_delayed_responses)) {
+        return;
+    }
+
     send_args_t *s_args = (send_args_t *)bpf_map_lookup_elem(&active_send_args, &id);
     if (s_args) {
         bpf_dbg_printk("Checking if we need to finish the request per thread id");

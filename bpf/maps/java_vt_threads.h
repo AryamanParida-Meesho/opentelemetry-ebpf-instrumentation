@@ -8,6 +8,7 @@
 
 #include <common/map_sizing.h>
 #include <common/pin_internal.h>
+#include <maps/process_uses.h>
 #include <pid/pid_helpers.h>
 #include <pid/types/pid_key.h>
 
@@ -40,6 +41,9 @@ struct {
 // alias after 2^31 VT creations in one JVM, and only if both are in flight
 // at the same instant.
 static __always_inline u8 java_vt_translate_tid(pid_key_t *p_key) {
+    if (!process_uses_any(k_uses_java_threads)) {
+        return 0;
+    }
     const u64 *vt_id = bpf_map_lookup_elem(&java_vt_threads, p_key);
     if (vt_id) {
         p_key->tid = JAVA_VT_TID_FLAG | ((u32)*vt_id & ~JAVA_VT_TID_FLAG);

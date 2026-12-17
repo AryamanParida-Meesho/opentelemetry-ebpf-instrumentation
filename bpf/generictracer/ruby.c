@@ -13,6 +13,7 @@
 #include <common/strings.h>
 
 #include <maps/puma_tasks.h>
+#include <maps/process_uses.h>
 
 #include <generictracer/maps/pid_tid_to_conn.h>
 
@@ -207,6 +208,7 @@ int GUARDED_PROG(obi_rb_ary_shift, struct pt_regs *, ctx) {
         connection_info_part_t *conn_part = bpf_map_lookup_elem(&puma_task_connections, &task_id);
         if (conn_part) {
             bpf_dbg_printk("stored item to id correlation, id = %llx, item %llx", id, item);
+            note_process_use(k_uses_puma);
             bpf_map_update_elem(&puma_worker_tasks, &id, &task_id, BPF_ANY);
 
             // Refresh traces_ctx_v1 for the worker thread. This handles the

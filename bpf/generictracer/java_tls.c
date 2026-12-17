@@ -26,6 +26,7 @@
 #include <maps/active_ssl_connections.h>
 #include <maps/java_tasks.h>
 #include <maps/java_vt_threads.h>
+#include <maps/process_uses.h>
 #include <maps/tp_char_buf_mem.h>
 
 #include <pid/pid.h>
@@ -270,6 +271,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sys_ioctl) {
         task_tid(&carrier);
 
         bpf_dbg_printk("Java VT mount carrier=%d vt=%lld", carrier.tid, vt_id);
+        note_process_use(k_uses_java_threads);
         bpf_map_update_elem(&java_vt_threads, &carrier, &vt_id, BPF_ANY);
 
         return 0;
@@ -305,6 +307,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sys_ioctl) {
         }
 
         bpf_dbg_printk("Java thread mapping [%d] -> [%d]", parent.tid, child.tid);
+        note_process_use(k_uses_java_threads);
         bpf_map_update_elem(&java_tasks, &child, &parent, BPF_ANY);
 
         // Walk the java_tasks chain to find the parent's server trace and
@@ -453,6 +456,7 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sys_ioctl) {
         }
 
         const u64 zero = 0;
+        note_process_use(k_uses_tls);
         bpf_map_update_elem(&active_ssl_connections, &p_conn, &zero, BPF_ANY);
         handle_buf_with_connection(ctx, &p_conn, buf, max_len, WITH_SSL, op, orig_dport, 0);
     }

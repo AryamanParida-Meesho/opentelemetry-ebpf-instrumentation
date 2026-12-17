@@ -27,6 +27,7 @@
 #include <maps/nginx_upstream.h>
 #include <maps/node_manual_ctx_shadow.h>
 #include <maps/nodejs_fd_map.h>
+#include <maps/process_uses.h>
 #include <maps/puma_tasks.h>
 #include <maps/python_thread_state.h>
 #include <maps/server_traces.h>
@@ -93,6 +94,10 @@ trace_key_from_pid_tid_with_p_key(trace_key_t *t_key, const pid_key_t *p_key, u6
 
 static __always_inline tp_info_pid_t *find_nginx_parent_trace(const pid_connection_info_t *p_conn,
                                                               u16 orig_dport) {
+    if (!process_uses_any(k_uses_nginx)) {
+        return NULL;
+    }
+
     connection_info_part_t client_part = {};
     populate_ephemeral_info(&client_part, &p_conn->conn, orig_dport, p_conn->pid, FD_CLIENT);
     fd_info_t *fd_info = fd_info_for_conn(&client_part);
@@ -110,6 +115,10 @@ static __always_inline tp_info_pid_t *find_nginx_parent_trace(const pid_connecti
 }
 
 static __always_inline tp_info_pid_t *find_puma_parent_trace(u64 id) {
+    if (!process_uses_any(k_uses_puma)) {
+        return NULL;
+    }
+
     puma_task_id_t *task_id = bpf_map_lookup_elem(&puma_worker_tasks, &id);
     bpf_dbg_printk("puma lookup: task_id=%llx", task_id);
     if (!task_id) {
@@ -128,6 +137,10 @@ static __always_inline tp_info_pid_t *find_puma_parent_trace(u64 id) {
 
 static __always_inline tp_info_pid_t *
 find_nodejs_parent_trace(const pid_connection_info_t *p_conn, u16 orig_dport, u64 pid_tgid) {
+    if (!process_uses_any(k_uses_nodejs)) {
+        return NULL;
+    }
+
     connection_info_part_t client_part = {};
     populate_ephemeral_info(&client_part, &p_conn->conn, orig_dport, p_conn->pid, FD_CLIENT);
     fd_info_t *fd_info = fd_info_for_conn(&client_part);
@@ -229,6 +242,9 @@ find_python_parent_trace(const trace_key_t *t_key, u64 pid_tgid, u8 *allow_paren
     if (allow_parent_fallback) {
         *allow_parent_fallback = 1;
     }
+    if (!process_uses_any(k_uses_python)) {
+        return NULL;
+    }
 
     python_task_ref_t task_ref = {};
     const python_task_resolution_t task_resolution =
@@ -261,6 +277,11 @@ find_python_parent_trace(const trace_key_t *t_key, u64 pid_tgid, u8 *allow_paren
 
 static __always_inline tp_info_pid_t *find_parent_java_trace(trace_key_t *t_key,
                                                              const tp_info_t *wire_tp) {
+    // without tasks, find_parent_process_trace finds all there is
+    if (!process_uses_any(k_uses_java_threads)) {
+        return NULL;
+    }
+
     // Up to 3 levels of thread nesting allowed
     enum { k_max_depth = 3 };
 
@@ -431,6 +452,9 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
 static __always_inline u8 nodejs_manual_parent_span_id(u64 pid_tgid,
                                                        const unsigned char *trace_id,
                                                        unsigned char *span_id_out) {
+    if (!process_uses_any(k_uses_nodejs)) {
+        return 0;
+    }
     // no shadow: this thread is not inside a Node.js manual span
     const obi_ctx_info_t *shadow = bpf_map_lookup_elem(&node_manual_ctx_shadow, &pid_tgid);
     if (!shadow) {

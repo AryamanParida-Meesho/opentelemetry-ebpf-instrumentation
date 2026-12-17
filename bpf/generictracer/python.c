@@ -13,6 +13,7 @@
 #include <maps/python_task_state.h>
 #include <maps/python_thread_state.h>
 #include <maps/connection_tracker.h>
+#include <maps/process_uses.h>
 
 #include <common/connection_info.h>
 #include <common/preempt_guard.h>
@@ -73,6 +74,7 @@ static __always_inline python_thread_state_t *get_or_create_python_thread_state(
     }
 
     python_thread_state_t initial_state = {};
+    note_process_use(k_uses_python);
     bpf_map_update_elem(&python_thread_state, &id, &initial_state, BPF_ANY);
     return (python_thread_state_t *)bpf_map_lookup_elem(&python_thread_state, &id);
 }

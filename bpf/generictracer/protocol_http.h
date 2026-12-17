@@ -45,6 +45,7 @@
 #include <maps/active_ssl_connections.h>
 #include <maps/connection_tracker.h>
 #include <maps/ongoing_http.h>
+#include <maps/process_uses.h>
 #include <maps/tp_info_mem.h>
 #include <maps/tp_char_buf_mem.h>
 
@@ -413,6 +414,7 @@ static __always_inline void handle_http_response(unsigned char *small_buf,
     }
 
     if (info->type == k_event_type_http_request) {
+        note_process_use(k_uses_delayed_responses);
         info->delayed = 1;
         mark_http_server_thread_trace_response_sent(info);
         if (high_request_volume && !info->ssl) {
@@ -427,6 +429,7 @@ static __always_inline void handle_http_response(unsigned char *small_buf,
     }
 
     bpf_dbg_printk("Delaying finish http for large request, orig_len=%d", orig_len);
+    note_process_use(k_uses_delayed_responses);
     info->delayed = 1;
 }
 

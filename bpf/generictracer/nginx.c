@@ -16,6 +16,7 @@
 #include <logger/bpf_dbg.h>
 
 #include <maps/nginx_upstream.h>
+#include <maps/process_uses.h>
 
 #include <pid/pid.h>
 
@@ -95,6 +96,7 @@ int GUARDED_PROG(obi_ngx_event_connect_peer_ret, struct pt_regs *, ctx) {
     if (fd) {
         fd_info_t fdinfo = {};
         fd_info(&fdinfo, fd, FD_CLIENT);
+        note_process_use(k_uses_nginx);
         bpf_map_update_elem(&nginx_upstream, &fdinfo, &part, BPF_ANY);
     }
 
