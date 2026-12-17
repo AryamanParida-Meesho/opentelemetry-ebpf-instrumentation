@@ -147,8 +147,8 @@ h2_walk_end_stream(grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *mem, u
     item->type = info->type;
     item->len = sizeof(*end) + held;
     item->stream_id = stream_id;
-    w->used += (sizeof(*item) + sizeof(*end) + held + k_h2_batch_align_mask) &
-               ~(u32)k_h2_batch_align_mask;
+    w->used +=
+        (sizeof(*item) + sizeof(*end) + held + k_h2_batch_align_mask) & ~(u32)k_h2_batch_align_mask;
 
     if (info->type == k_event_type_http_client) {
         obi_ctx__restore_server(&info->tp);
@@ -270,8 +270,8 @@ static __always_inline u8 h2_walk_on_headers(grpc_frames_ctx_t *g_ctx,
         h2_walk_skip(w, w->frame_len);
         return k_h2_walk_go;
     }
-    const u8 response =
-        info ? h2_response_direction(info->type, w->direction) : w->role == k_h2_walk_role_responses;
+    const u8 response = info ? h2_response_direction(info->type, w->direction)
+                             : w->role == k_h2_walk_role_responses;
 
     http2_batch_item_t *item = h2_batch_item_at(mem, used);
     item->kind =
@@ -666,8 +666,8 @@ static int h2_walk_dropped_step(u32 i, void *ctx) {
     const unsigned char *frame = (const unsigned char *)(item + 1);
     const u8 request = kind == k_event_type_k_http2_request_headers;
     bool ok = false;
-    const u32 inserts = h2_block_inserts(
-        mem, at + sizeof(*item), h2_frame_payload_len(frame), frame[4], len, &ok);
+    const u32 inserts =
+        h2_block_inserts(mem, at + sizeof(*item), h2_frame_payload_len(frame), frame[4], len, &ok);
     http2_conn_info_data_t *conn =
         bpf_map_lookup_elem(&ongoing_http2_connections, &g_ctx->args.pid_conn);
     if (!conn) {
