@@ -35,6 +35,8 @@ enum {
 
 #include <common/h2_frame_walk.h>
 
+#include <generictracer/h2_flow.h>
+
 _Static_assert(sizeof(http2_batch_t) + sizeof(http2_batch_item_t) + k_h2_header_block_max <=
                    k_h2_batch_soft_max,
                "a block of the default maximum frame size must fit an empty batch");
@@ -383,8 +385,7 @@ static __always_inline bool h2_walk_begin(grpc_frames_ctx_t *g_ctx) {
     h2_walk_next_frame(w);
 
     w->direction = args->direction;
-    const u8 side = args->orig_dport == args->pid_conn.conn.d_port;
-    w->flow = (side << 1) | (args->direction == TCP_SEND);
+    w->flow = h2_flow_index(&args->pid_conn, args->direction, args->orig_dport);
     w->tracked = args->seq_valid == k_seq_exact || args->direction == TCP_RECV;
     w->role = h2_flow_role(conn, w->flow);
 

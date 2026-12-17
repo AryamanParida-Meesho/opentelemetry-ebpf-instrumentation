@@ -498,6 +498,42 @@ static __always_inline bool is_skipped_sock(struct sock *sk) {
     return parse_sock_info(sk, &conn) && is_skipped_loopback(g_skip_loopback_ports, &conn);
 }
 
+// off the stack, which the tcp_sendmsg probe has none left of
+SCRATCH_MEM_SIZED(h2_send_iter, sizeof(iovec_iter_ctx))
+
+// A write to an HTTP/2 connection whose frames are followed. Returns true when
+// nothing is left to do for it.
+static __always_inline bool sendmsg_h2(void *ctx,
+                                       u64 id,
+                                       struct msghdr *msg,
+                                       const pid_connection_info_t *p_conn,
+                                       u16 orig_dport,
+                                       struct sock *sk,
+                                       u32 size) {
+    const u32 seq = BPF_CORE_READ((struct tcp_sock *)sk, write_seq);
+    const enum h2_place place = h2_flow_enter(p_conn, TCP_SEND, orig_dport, seq, size);
+    if (place == k_h2_place_unknown) {
+        return false;
+    }
+    // the return probe must not find another socket's arguments
+    bpf_map_delete_elem(&active_send_args, &id);
+    if (place == k_h2_place_body) {
+        return true;
+    }
+    iovec_iter_ctx *iter = (iovec_iter_ctx *)h2_send_iter_mem();
+    if (!iter) {
+        return false;
+    }
+    get_iovec_ctx(iter, (struct iov_iter___dummy *)&msg->msg_iter);
+    u32 segs = 0;
+    const void *src = iovec_source(iter, &segs);
+    if (!src) {
+        return false;
+    }
+    handle_h2_frames(ctx, p_conn, src, segs, size, seq, TCP_SEND, orig_dport, sk);
+    return true;
+}
+
 // Main HTTP read and write operations are handled with tcp_sendmsg and tcp_recvmsg
 
 // The size argument here will be always the total response size.
@@ -534,6 +570,10 @@ int BPF_KPROBE_GUARDED(obi_kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *m
         sort_connection_info(&s_args.p_conn.conn);
         s_args.p_conn.pid = pid_from_pid_tgid(id);
         s_args.orig_dport = orig_dport;
+
+        if (size > 0 && sendmsg_h2(ctx, id, msg, &s_args.p_conn, orig_dport, sk, (u32)size)) {
+            return 0;
+        }
 
         cp_support_established(&s_args.p_conn);
         connect_ssl_to_connection(id, &s_args.p_conn, TCP_SEND, orig_dport);
@@ -1157,6 +1197,32 @@ static __always_inline void mark_port_unreadable(u16 port) {
     }
 }
 
+// A read of an HTTP/2 connection whose frames are followed. Returns true when
+// nothing is left to do for it.
+static __always_inline bool return_recvmsg_h2(void *ctx,
+                                              const recv_args_t *args,
+                                              const pid_connection_info_t *info,
+                                              u16 orig_dport,
+                                              struct sock *sk,
+                                              u64 id,
+                                              u32 seq,
+                                              u32 copied_len) {
+    u32 segs = 0;
+    const void *src = iovec_source((const iovec_iter_ctx *)&args->iovec_ctx, &segs);
+    if (!src) {
+        return false;
+    }
+    const enum h2_place place = h2_flow_enter(info, TCP_RECV, orig_dport, seq, copied_len);
+    if (place == k_h2_place_unknown) {
+        return false;
+    }
+    bpf_map_delete_elem(&active_recv_args, &id);
+    if (place == k_h2_place_frames) {
+        handle_h2_frames(ctx, info, src, segs, copied_len, seq, TCP_RECV, orig_dport, sk);
+    }
+    return true;
+}
+
 static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 id, int copied_len) {
     recv_args_t *args = bpf_map_lookup_elem(&active_recv_args, &id);
 
@@ -1199,6 +1265,17 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
         return 0;
     }
 
+    // copied_seq is where this read ended in the stream.
+    const u32 seq = BPF_CORE_READ((struct tcp_sock *)sock_ptr, copied_seq) - (u32)copied_len;
+    const bool parsed = parse_sock_info((struct sock *)sock_ptr, &info.conn);
+    const u16 orig_dport = info.conn.d_port;
+    sort_connection_info(&info.conn);
+    info.pid = pid_from_pid_tgid(id);
+    if (args && parsed &&
+        return_recvmsg_h2(ctx, args, &info, orig_dport, sock_ptr, id, seq, (u32)copied_len)) {
+        return 0;
+    }
+
     unsigned char *buf = 0;
     bool from_backup = false;
     const void *rest = NULL;
@@ -1224,11 +1301,8 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
         }
     }
 
-    if (parse_sock_info((struct sock *)sock_ptr, &info.conn)) {
-        const u16 orig_dport = info.conn.d_port;
+    if (parsed) {
         d_print_http_connection_info(&info.conn);
-        sort_connection_info(&info.conn);
-        info.pid = pid_from_pid_tgid(id);
 
         if (!buf) {
             // We couldn't find any buffer to do the work for the recvmsg.
@@ -1273,8 +1347,6 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
                 // read nor known to follow the previous one.
                 const u32 readable_len =
                     from_backup ? min(received_len, (u32)k_backup_buffer_len) : (u32)copied_len;
-                // copied_seq is where this read ended in the stream.
-                const u32 end_seq = BPF_CORE_READ((struct tcp_sock *)sock_ptr, copied_seq);
                 // doesn't return must be logically last statement
                 handle_stream_buf_with_connection(ctx,
                                                   &info,
@@ -1284,7 +1356,7 @@ static __always_inline int return_recvmsg(void *ctx, struct sock *in_sock, u64 i
                                                   rest_segs,
                                                   received_len,
                                                   readable_len,
-                                                  end_seq - received_len,
+                                                  seq,
                                                   from_backup ? k_seq_none : k_seq_exact,
                                                   NO_SSL,
                                                   TCP_RECV,

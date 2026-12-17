@@ -16,6 +16,7 @@
 #include <common/protocol_http_helpers.h>
 #include <common/usdt.h>
 
+#include <generictracer/h2_flow.h>
 #include <generictracer/k_tracer_tailcall.h>
 #include <generictracer/protocol_common.h>
 
@@ -139,6 +140,44 @@ static __always_inline void handle_stream_buf_with_connection(void *ctx,
     args->seq_valid = seq_valid;
 
     preempt_guarded_tail_call(ctx, &jump_table, k_tail_handle_buf_with_args);
+}
+
+// Walks the frames of a send or read that h2_flow_enter placed, where the bytes
+// are: src is the user buffer, or the iovec array of segs segments. They need no
+// copy and no parser to recognize them. Returns only when it could not.
+static __always_inline void handle_h2_frames(void *ctx,
+                                             const pid_connection_info_t *pid_conn,
+                                             const void *src,
+                                             u32 segs,
+                                             u32 len,
+                                             u32 seq,
+                                             u8 direction,
+                                             u16 orig_dport,
+                                             struct sock *sk) {
+    call_protocol_args_t *args = protocol_args();
+    if (!args || !src) {
+        return;
+    }
+    args->pid_conn = *pid_conn;
+    args->ssl = NO_SSL;
+    args->direction = direction;
+    args->orig_dport = orig_dport;
+    args->sock_ptr = (u64)sk;
+    args->u_buf = 0;
+    args->bytes_len = (int)len;
+    args->user_buf = segs ? 0 : (u64)src;
+    args->user_len = len;
+    args->iov = segs ? (u64)src : 0;
+    args->iov_segs = segs;
+    args->total_len = len;
+    args->readable_len = len;
+    args->seq = seq;
+    args->seq_valid = k_seq_exact;
+    args->lw_thread = k_lw_thread_none;
+    args->protocols = k_protocol_selector_all;
+    args->protocol_type = k_protocol_type_unknown;
+
+    preempt_guarded_tail_call(ctx, &jump_table, k_tail_protocol_http2);
 }
 
 static __always_inline void handle_buf_with_connection(void *ctx,
