@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -81,6 +82,12 @@ type h2Connection struct {
 	completed map[uint32]struct{}
 	// budgeted is how many of streams were taken from h2StreamBudget
 	budgeted int
+	// gen is the sweep generation of the connection's last record (h2Sweeper);
+	// small says its maps were made again empty since; no unanswered stream is
+	// older than oldest
+	gen    uint32
+	small  bool
+	oldest uint32
 	// last HPACK poisoning generations the kernel reported per direction
 	reqGen  uint8
 	respGen uint8
@@ -159,6 +166,8 @@ type pendingH2Event struct {
 }
 
 type h2StreamMeta struct {
+	// gen is the sweep generation the stream was first kept in (h2Sweeper)
+	gen          uint32
 	requestSeen  bool
 	request      h2RequestMeta
 	requestOK    bool
@@ -1095,6 +1104,81 @@ func (h2c *h2Connection) settleBudget() {
 	}
 }
 
+const (
+	// h2SweepEvery is how often the kept connections are swept, at most: the
+	// clock is read once per h2SweepCheck new streams.
+	h2SweepEvery = 10 * time.Second
+	h2SweepCheck = 64
+	// h2UnansweredGens is how many sweeps a stream the server has not answered
+	// is kept for, 50 to 60 s. Nothing else ends such a stream: a call cancelled
+	// at its deadline (RST_STREAM) never ends on the wire, nor does a stream of a
+	// connection that closed, and the cache drops a closed connection only when
+	// 10,240 newer ones push it out. A stream the server answered (its headers
+	// came) is kept until it ends, as a long stream is.
+	h2UnansweredGens = 6
+)
+
+// h2Sweeper forgets streams the server never answered, and makes the maps of
+// idle connections small again: with cancelled calls or connections that
+// close, they would otherwise hold up to 128 streams each for every one of the
+// 10,240 connections the cache keeps.
+type h2Sweeper struct {
+	gen    uint32
+	news   uint32
+	nextAt time.Time
+}
+
+// tick counts a new stream and sweeps the cache when h2SweepEvery has passed.
+func (s *h2Sweeper) tick(conns *lru.Cache[uint64, *h2Connection]) {
+	if s.news++; s.news%h2SweepCheck != 0 {
+		return
+	}
+	now := time.Now()
+	if now.Before(s.nextAt) {
+		return
+	}
+	s.nextAt = now.Add(h2SweepEvery)
+	s.gen++
+	for _, h2c := range conns.Values() {
+		h2c.sweep(s.gen)
+	}
+}
+
+// stamp records the sweep generation a new stream is first kept in.
+func (h2c *h2Connection) stamp(stream *h2StreamMeta, gen uint32) {
+	stream.gen = gen
+	if len(h2c.streams) == 1 {
+		h2c.oldest = gen
+	}
+}
+
+// sweep forgets the streams of the connection that waited h2UnansweredGens
+// sweeps for the server's headers, and when the connection is idle as long,
+// starts its maps again empty: a map keeps the room of the most it ever held.
+// A connection whose unanswered streams are all younger is not looked through.
+func (h2c *h2Connection) sweep(gen uint32) {
+	if len(h2c.streams) > 0 && gen-h2c.oldest >= h2UnansweredGens {
+		oldest := gen
+		for id, stream := range h2c.streams {
+			switch {
+			case !stream.responseSeen && gen-stream.gen >= h2UnansweredGens:
+				delete(h2c.streams, id)
+			case !stream.responseSeen && gen-stream.gen > gen-oldest:
+				// answered streams stay: only the others bound the next look
+				oldest = stream.gen
+			}
+		}
+		h2c.oldest = oldest
+		h2c.settleBudget()
+	}
+	if !h2c.small && len(h2c.streams) == 0 && gen-h2c.gen >= h2UnansweredGens {
+		// late blocks of finished streams come within moments, not a minute
+		h2c.streams = map[uint32]*h2StreamMeta{}
+		h2c.completed = map[uint32]struct{}{}
+		h2c.small = true
+	}
+}
+
 // h2HeaderCapture is the header block a header event holds: the block the
 // kernel appended to the event when it has one, else the inline capture.
 func h2HeaderCapture(event *BPFHTTP2Info, block []byte) []byte {
@@ -1132,6 +1216,7 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	if h2c == nil {
 		return nil
 	}
+	h2c.gen, h2c.small = parseContext.h2sweep.gen, false
 	if newConn && !known {
 		h2c.fromStart = true
 	}
@@ -1154,8 +1239,10 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 		// a late header block of a finished stream: decode it to keep the tables
 		// in sync, but keep nothing for a stream that will not complete again
 		stream = &h2StreamMeta{}
-	} else {
+	} else if stream = h2c.streams[event.StreamId]; stream == nil {
+		parseContext.h2sweep.tick(parseContext.h2c)
 		stream = getOrInitH2Stream(h2c, event.StreamId)
+		h2c.stamp(stream, parseContext.h2sweep.gen)
 	}
 
 	flags := event.Flags

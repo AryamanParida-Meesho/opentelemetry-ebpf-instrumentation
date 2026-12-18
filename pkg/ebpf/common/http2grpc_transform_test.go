@@ -1400,6 +1400,90 @@ func TestPendingStreamsShareABudget(t *testing.T) {
 	require.Zero(t, greedy.budgeted)
 }
 
+// Streams the server never answers, as calls cancelled at a deadline, go after
+// h2UnansweredGens sweeps, giving back what they took of the shared budget; an
+// answered stream stays until it ends, and an idle connection's maps start
+// again small.
+func TestSweepForgetsUnansweredStreams(t *testing.T) {
+	before := h2StreamBudget.Load()
+	conns := mustLRU(t, 4)
+	var sweeper h2Sweeper
+	h2c := getOrInitH2Conn(conns, 1)
+	for id := range uint32(minPendingH2Streams + 10) {
+		getOrInitH2Stream(h2c, 2*id+1)
+	}
+	h2c.streams[1].responseSeen = true
+	require.Equal(t, 10, h2c.budgeted)
+
+	for range h2UnansweredGens - 1 {
+		sweeper.gen++
+		h2c.sweep(sweeper.gen)
+	}
+	require.Len(t, h2c.streams, minPendingH2Streams+10, "not yet")
+	h2c.stamp(getOrInitH2Stream(h2c, 9999), sweeper.gen)
+	sweeper.gen++
+	h2c.sweep(sweeper.gen)
+	require.Len(t, h2c.streams, 2)
+	require.Contains(t, h2c.streams, uint32(1), "answered")
+	require.Contains(t, h2c.streams, uint32(9999), "kept a sweep ago")
+	require.Zero(t, h2c.budgeted)
+	require.Equal(t, before, h2StreamBudget.Load())
+	require.False(t, h2c.small, "it still has streams")
+	require.Equal(t, sweeper.gen-1, h2c.oldest, "the oldest unanswered stream left")
+
+	// idle and empty: its maps are made again
+	clear(h2c.streams)
+	h2c.completed[3] = struct{}{}
+	h2c.sweep(sweeper.gen)
+	require.True(t, h2c.small)
+	require.Empty(t, h2c.completed)
+	require.NotNil(t, h2c.streams)
+
+	// the clock is read once per h2SweepCheck new streams; the first read sweeps
+	other := getOrInitH2Conn(conns, 2)
+	getOrInitH2Stream(other, 1)
+	for range h2SweepCheck - 1 {
+		sweeper.tick(conns)
+	}
+	gen := sweeper.gen
+	sweeper.tick(conns)
+	require.Equal(t, gen+1, sweeper.gen)
+	for range h2SweepCheck {
+		sweeper.tick(conns)
+	}
+	require.Equal(t, gen+1, sweeper.gen, "h2SweepEvery has not passed")
+}
+
+// A sweep of a full cache: 10,240 connections with 128 streams each. young:
+// none old enough to look at (the usual sweep); answered: every stream looked
+// at, none forgotten (all of them long streams the server answered).
+func BenchmarkH2SweepFullCache(b *testing.B) {
+	for _, bc := range []struct {
+		name     string
+		gen      uint32
+		answered bool
+	}{{"young", 1, false}, {"answered", h2UnansweredGens, true}} {
+		b.Run(bc.name, func(b *testing.B) {
+			conns, _ := lru.NewWithEvict(1024*10, func(_ uint64, conn *h2Connection) { conn.dropStreams() })
+			for c := range uint64(1024 * 10) {
+				h2c := getOrInitH2Conn(conns, c+1)
+				for id := range uint32(minPendingH2Streams) {
+					stream := getOrInitH2Stream(h2c, 2*id+1)
+					h2c.stamp(stream, 0)
+					stream.responseSeen = bc.answered
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for _, h2c := range conns.Values() {
+					h2c.sweep(bc.gen)
+				}
+			}
+		})
+	}
+}
+
 func TestRejectedHeaderObservationDoesNotAlterCache(t *testing.T) {
 	parseContext := NewEBPFParseContext(nil, nil, nil)
 	event := h2Event(makeHeadersFrame(t, []byte{0x82, 0x84}), nil, 1070, 1)

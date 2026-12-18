@@ -362,6 +362,9 @@ type EBPFParseContext struct {
 	discardPendingGoHTTPClients atomic.Bool
 	emitSpans                   func([]request.Span)
 	stopEmitting                context.CancelFunc
+
+	// h2sweep forgets streams nothing will end
+	h2sweep h2Sweeper
 }
 
 // sharedForwarder is implemented by ringBufForwarder[T] so that
