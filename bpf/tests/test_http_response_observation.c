@@ -124,12 +124,15 @@ static void test_struct_grew_by_exactly_the_snapshot(void) {
     assert_true(sizeof(http_info_t) % 8 == 0, "http_info_t stays 8-byte aligned in size");
     assert_true(offsetof(http_info_t, response_bytes_at_request) % sizeof(u64) == 0,
                 "the snapshot is aligned, so it added no padding beyond its own word");
-    // Meesho fork: host_scan (the request's Host header) follows the marker; the
-    // marker still sits in the padding that ended the record before it.
+    // Meesho fork: the wire flag takes the byte after the marker, and its explicit
+    // padding leads to host_scan (the request's Host header), so neither adds a hole.
     const size_t after_marker = offsetof(http_info_t, response_observation) + sizeof(u8);
-    assert_true(offsetof(http_info_t, host_scan) >= after_marker &&
-                    offsetof(http_info_t, host_scan) - after_marker < sizeof(u32),
-                "the marker is followed only by alignment, then the host scan");
+    assert_true(offsetof(http_info_t, parent_from_wire) == after_marker,
+                "the wire flag takes the byte after the marker");
+    const size_t after_flag_pad = offsetof(http_info_t, _pad) + sizeof(((http_info_t *)NULL)->_pad);
+    assert_true(offsetof(http_info_t, host_scan) == after_flag_pad &&
+                    after_flag_pad % sizeof(u64) == 0,
+                "the wire flag's padding ends on a word, where the host scan starts");
     assert_true(offsetof(http_info_t, host_scan) + sizeof(http1_host_scan_t) + sizeof(u64) >
                     sizeof(http_info_t),
                 "the host scan closes the record, with at most alignment after it");

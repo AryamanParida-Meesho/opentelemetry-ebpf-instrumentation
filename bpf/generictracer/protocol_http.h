@@ -609,6 +609,7 @@ static __always_inline void resolve_wire_client_parent(call_protocol_args_t *arg
     http_info_t *info = bpf_map_lookup_elem(&ongoing_http, &args->pid_conn);
     if (info) {
         info->parent_status = status;
+        info->parent_from_wire = 1;
     }
 }
 

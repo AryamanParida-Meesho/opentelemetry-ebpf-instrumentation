@@ -83,6 +83,10 @@ typedef struct http_info {
     enum parent_status parent_status;
     enum event_source_type event_source;
     u8 response_observation;
+    // Meesho fork: 1 when a client request's own traceparent chose its parent
+    // (find_trace_for_wire_client_request) rather than the thread's last request.
+    u8 parent_from_wire;
+    u8 _pad[7];
     // Meesho fork: the request's Host header, read past buf (common/http1_host.h).
     http1_host_scan_t host_scan;
 } http_info_t;

@@ -424,6 +424,22 @@ func TestHTTPInfoEventToSpanCarriesAliasTraceID(t *testing.T) {
 	assert.Equal(t, trace.TraceID(alias), span.AliasTraceID)
 }
 
+func TestHTTPInfoEventToSpanCarriesParentFromWire(t *testing.T) {
+	for _, fromWire := range []uint8{0, 1} {
+		event := BPFHTTPInfo{Type: uint8(request.EventTypeHTTPClient), Status: 200, ParentFromWire: fromWire}
+		event.ConnInfo.D_port = 8080
+		copy(event.Buf[:], "GET /work HTTP/1.1\r\nHost: svc-a\r\n\r\n")
+
+		span, ignored, err := HTTPInfoEventToSpan(nil, &event)
+		require.NoError(t, err)
+		assert.False(t, ignored)
+		assert.Equal(t, fromWire == 1, span.ParentFromWire)
+
+		info := HTTPInfo{BPFHTTPInfo: event}
+		assert.Equal(t, fromWire == 1, httpInfoToSpanLegacy(&info).ParentFromWire)
+	}
+}
+
 func TestMethodURLParsing(t *testing.T) {
 	for _, s := range []string{
 		"GET /test ",
