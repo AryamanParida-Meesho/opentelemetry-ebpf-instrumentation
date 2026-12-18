@@ -111,6 +111,7 @@ func TestH2ClientSpanKeepsInProcessParentOfSameTrace(t *testing.T) {
 	span := completeH2(t, parseContext, ev)
 	assert.Equal(t, w3cTrace(1), span.TraceID)
 	assert.Equal(t, trace.SpanID{5}, span.ParentSpanID)
+	assert.True(t, span.ParentFromWire, "the wire's trace confirms the kernel's parent")
 }
 
 // A proxy (Envoy) serves many requests per thread: the kernel can tie a call
@@ -125,6 +126,22 @@ func TestH2ClientSpanTakesWireTraceOverOtherRequest(t *testing.T) {
 	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
 	span := completeH2(t, parseContext, ev)
 	assert.Equal(t, w3cTrace(1), span.TraceID)
+	assert.True(t, span.ParentFromWire, "the wire's trace replaced the thread's request")
+}
+
+// Without a traceparent on the wire, the kernel's parent is the thread's alone.
+func TestH2ClientSpanWithoutTraceparentKeepsThreadParent(t *testing.T) {
+	parseContext := NewEBPFParseContext(nil, nil, nil)
+	enc := &h2ConnEncoder{}
+	enc.enc = hpack.NewEncoder(&enc.buf)
+
+	ev := kernelEvent(enc.frame(t, requestFields(pathA, "")), nil, 78, 1, request.EventTypeHTTPClient, true)
+	ev.Tp.ParentId = [8]uint8{5}
+	observeH2Headers(t, parseContext, ev, EventTypeKHTTP2RequestHeaders)
+	span := completeH2(t, parseContext, ev)
+	assert.Equal(t, kernelTrace, span.TraceID)
+	assert.Equal(t, trace.SpanID{5}, span.ParentSpanID)
+	assert.False(t, span.ParentFromWire)
 }
 
 // Java -> Java over gRPC: the server span keeps the kernel's id (calls on its

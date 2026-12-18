@@ -82,7 +82,12 @@ func wireTraceContextField(hf bhpack.HeaderField, name string) (wireTraceContext
 // traceresponse the app echoed when nothing came in.
 func applyH2WireContext(span *request.Span, tp wireTraceContext, alias trace.TraceID) {
 	if span.IsClientSpan() {
-		if tp.valid() && (!span.ParentSpanID.IsValid() || tp.traceID != span.TraceID) {
+		if !tp.valid() {
+			return
+		}
+		// Either way the parent now agrees with the wire's trace.
+		span.ParentFromWire = true
+		if !span.ParentSpanID.IsValid() || tp.traceID != span.TraceID {
 			span.TraceID = tp.traceID
 			span.ParentSpanID = tp.spanID
 		}

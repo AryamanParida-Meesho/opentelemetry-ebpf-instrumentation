@@ -1570,6 +1570,11 @@ type Span struct {
 	// differs from TraceID: the in-process id its egress calls carry. Only
 	// server spans set it; the api_dependency join uses both ids.
 	AliasTraceID trace.TraceID `json:"-"`
+	// ParentFromWire (Meesho fork) marks a client span whose parent the trace
+	// context on the wire decided: the span took that context, or the kernel's
+	// parent is in the same trace. The api_dependency join relies on such a
+	// parent even where a thread serves many requests at once (a proxy).
+	ParentFromWire bool `json:"-"`
 	// ParentConditional marks a parent that may already have finished when this
 	// span started: BPF cannot tell at that moment, so the pipeline settles the
 	// link against the parent span's real end timestamp before export.

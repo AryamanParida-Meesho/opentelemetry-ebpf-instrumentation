@@ -31,6 +31,16 @@
 //  4. ambiguous: entries with different APIs both contain the call and are not
 //     nested. Counted with entry_api="AMBIGUOUS", never guessed.
 //
+// A forwarding proxy (Envoy) serves many requests per thread, so a trace and
+// parent the kernel took from the thread alone often belong to another
+// request. A forward is the request the proxy received, so when such an entry
+// is of another kind (match key), the forward is joined to a request the proxy
+// received of its own kind, to the forward's host first (join="key"), and
+// waits for one if none is known yet; hosts that name the kind differently
+// leave it unjoined. An entry the wire's trace context decided is kept, and so
+// are the calls the proxy makes on its own behalf (envoy.service.*: ext_proc,
+// rate limit, ext_authz).
+//
 // A call with an exact parent is counted at once. Any other call waits a short
 // settle period after its own arrival and after its trace's latest entry, so
 // that a sibling entry also holding it is known before the window choice. A
@@ -52,8 +62,11 @@ package otel
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +75,7 @@ import (
 
 	instrument "go.opentelemetry.io/obi/pkg/export/otel/metric/api/metric"
 
+	"go.opentelemetry.io/obi/pkg/appolly/app"
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
 	attr "go.opentelemetry.io/obi/pkg/export/attributes/names"
 )
@@ -110,6 +124,35 @@ const (
 	joinTrace     = "trace"
 	joinWindow    = "window"
 	joinAmbiguous = "ambiguous"
+	joinKey       = "key"
+
+	apiDepProxyRecentKeys   = 4096  // request kinds a proxy instance remembers
+	apiDepProxyHostsPerKind = 8     // hosts remembered per request kind
+	apiDepProxyMaxWaiting   = 16384 // forwards waiting for a request of their kind
+	// apiDepProxyOwnPrefix names the gRPC services a proxy calls on its own
+	// behalf, not as a forward.
+	apiDepProxyOwnPrefix = "envoy.service."
+)
+
+// apiDepProxyPrograms are the programs whose calls forward the requests they
+// receive.
+var apiDepProxyPrograms = map[string]struct{}{"envoy": {}}
+
+// apiDepProgram is a process's program name, as OBI's /proc shows it.
+var apiDepProgram = func(pid app.PID) string {
+	name, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(name))
+}
+
+type apiDepProxyKind uint8
+
+const (
+	apiDepProxyUnknown apiDepProxyKind = iota
+	apiDepProxyNo
+	apiDepProxyYes
 )
 
 type apiDepCall struct {
@@ -123,6 +166,8 @@ type apiDepCall struct {
 	// server is where serverAddr runs when it is an IP, not a host name
 	server   apiDepPlace
 	parented bool
+	// parentFromWire: the wire's trace context decided the parent
+	parentFromWire bool
 }
 
 // apiDepEntry is an entry span remembered for its trace. viaAlias marks an
@@ -206,6 +251,19 @@ type apiDepTracker struct {
 	loggedLocal bool
 	// epoch tells these counters from earlier ones with the same labels
 	epoch string
+
+	// proxy says whether the instance's process forwards the requests it
+	// receives; recent holds, per match key, the latest request it received
+	// for each host, and proxyWaiting the forwards no request of their kind
+	// is known for yet.
+	proxy        apiDepProxyKind
+	recent       map[string][]apiDepRecent
+	proxyWaiting []apiDepCall
+}
+
+type apiDepRecent struct {
+	entry apiDepEntry
+	seen  time.Time
 }
 
 func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument.Int64Counter, placer *apiDepPlacer) *apiDepTracker {
@@ -221,6 +279,7 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		keys:    map[[4]string]map[string]struct{}{},
 		hosts:   map[apiDepEntryKey]apiDepSet{},
 		pairSet: map[apiDepPairLabels]apiDepSet{},
+		recent:  map[string][]apiDepRecent{},
 		placer:  placer,
 		epoch:   strconv.FormatInt(time.Now().UnixNano(), 36),
 	}
@@ -258,8 +317,12 @@ func (a *apiDepTracker) Span(span *request.Span) {
 		a.instance = span.Service.UID.Instance
 	}
 	cluster, local := a.cluster, a.local
+	proxyUnknown := a.proxy == apiDepProxyUnknown
 	a.mu.Unlock()
 
+	if proxyUnknown {
+		a.learnProxy(span)
+	}
 	// Kubernetes store lookups happen outside the tracker lock.
 	if local.zone == "" {
 		local = a.learnLocal(span, cluster)
@@ -283,6 +346,7 @@ func (a *apiDepTracker) Span(span *request.Span) {
 	default:
 		records = a.addLinkLocked(span)
 	}
+	records = a.joinProxyForwardsLocked(records)
 	a.mu.Unlock()
 
 	if entry != nil {
@@ -368,6 +432,8 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 		serverAddr: apiDepHost(apiDepServerAddr(span)),
 		server:     server,
 		parented:   span.ParentSpanID.IsValid(),
+
+		parentFromWire: span.ParentFromWire,
 	}
 	t := a.traceLocked(span.TraceID)
 	if e := t.entryFor(call.parentID); e != nil {
@@ -391,6 +457,9 @@ func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace, k
 		client: client,
 	}
 	records := a.rememberEntryLocked(span.TraceID, entry)
+	if a.proxy == apiDepProxyYes {
+		a.rememberKindLocked(entry)
+	}
 	// Alias patch: the app echoed its own trace id for this request, so its
 	// egress calls may carry either id — remember the entry under both.
 	if span.AliasTraceID.IsValid() && span.AliasTraceID != span.TraceID {
@@ -496,6 +565,8 @@ func (a *apiDepTracker) sweep(now time.Time) {
 			delete(a.waiting, id)
 		}
 	}
+	records = a.joinProxyForwardsLocked(records)
+	records = append(records, a.sweepProxyLocked(now)...)
 	cluster, local := a.cluster, a.local
 	a.mu.Unlock()
 
@@ -590,6 +661,145 @@ func sameAPI(entries []apiDepEntry) bool {
 		}
 	}
 	return true
+}
+
+// learnProxy decides once, from the span's process, whether the instance is a
+// forwarding proxy.
+func (a *apiDepTracker) learnProxy(span *request.Span) {
+	pid := span.Service.ProcPID
+	if pid == 0 {
+		return
+	}
+	program := apiDepProgram(pid)
+	kind := apiDepProxyNo
+	if _, ok := apiDepProxyPrograms[program]; ok {
+		kind = apiDepProxyYes
+	}
+
+	a.mu.Lock()
+	a.proxy = kind
+	a.mu.Unlock()
+	if kind == apiDepProxyYes {
+		slog.Debug("api_dependency: forwards joined by request kind", "program", program, "pid", pid)
+	}
+}
+
+// rememberKindLocked keeps the latest request the proxy received of the
+// entry's match key and host.
+func (a *apiDepTracker) rememberKindLocked(e apiDepEntry) {
+	if e.key == "" {
+		return
+	}
+	kinds, known := a.recent[e.key]
+	if !known && len(a.recent) >= apiDepProxyRecentKeys {
+		return
+	}
+	latest := apiDepRecent{entry: e, seen: a.now()}
+	for i := range kinds {
+		if kinds[i].entry.host == e.host {
+			kinds[i] = latest
+			return
+		}
+	}
+	if len(kinds) < apiDepProxyHostsPerKind {
+		a.recent[e.key] = append(kinds, latest)
+	}
+}
+
+// joinProxyForwardsLocked moves each forward the wire did not tie to a
+// request of its kind to a request of its own kind. A forward with none known
+// yet waits in proxyWaiting.
+func (a *apiDepTracker) joinProxyForwardsLocked(records []apiDepRecord) []apiDepRecord {
+	if a.proxy != apiDepProxyYes {
+		return records
+	}
+
+	kept := records[:0]
+	for _, r := range records {
+		if !forwardOfAnotherKind(&r) {
+			kept = append(kept, r)
+			continue
+		}
+		if joined, ok := a.joinByKindLocked(r.call); ok {
+			kept = append(kept, joined)
+			continue
+		}
+		if len(a.proxyWaiting) < apiDepProxyMaxWaiting {
+			a.proxyWaiting = append(a.proxyWaiting, r.call)
+		}
+	}
+	return kept
+}
+
+// forwardOfAnotherKind says whether a proxy's record joins a forward to a
+// request of another kind through a trace or parent the wire did not decide.
+func forwardOfAnotherKind(r *apiDepRecord) bool {
+	switch {
+	case r.join == joinKey, r.call.parentFromWire, r.call.dstKey == "":
+		return false
+	case strings.HasPrefix(r.call.dstKey, apiDepProxyOwnPrefix):
+		return false
+	}
+	return r.call.dstKey != r.entry.key
+}
+
+// joinByKindLocked joins a forward to the latest request of its kind sent to
+// its own host, or else to any host when every host names the kind alike.
+func (a *apiDepTracker) joinByKindLocked(c apiDepCall) (apiDepRecord, bool) {
+	kinds := a.recent[c.dstKey]
+	if len(kinds) == 0 {
+		return apiDepRecord{}, false
+	}
+
+	latest := kinds[0]
+	for _, k := range kinds {
+		if k.entry.host == c.serverAddr {
+			return apiDepRecord{entry: k.entry, call: c, join: joinKey}, true
+		}
+		if k.entry.api != latest.entry.api {
+			return apiDepRecord{}, false
+		}
+		if k.seen.After(latest.seen) {
+			latest = k
+		}
+	}
+	return apiDepRecord{entry: latest.entry, call: c, join: joinKey}, true
+}
+
+// sweepProxyLocked joins the waiting forwards whose kind is now known, drops
+// those that waited apiDepMaxWait, and forgets kinds not received for as long.
+func (a *apiDepTracker) sweepProxyLocked(now time.Time) []apiDepRecord {
+	if a.proxy != apiDepProxyYes {
+		return nil
+	}
+
+	var records []apiDepRecord
+	kept := a.proxyWaiting[:0]
+	for _, c := range a.proxyWaiting {
+		if joined, ok := a.joinByKindLocked(c); ok {
+			records = append(records, joined)
+			continue
+		}
+		if now.Sub(c.arrived) < apiDepMaxWait {
+			kept = append(kept, c)
+		}
+	}
+	a.proxyWaiting = kept
+
+	for key, kinds := range a.recent {
+		fresh := kinds[:0]
+		for _, k := range kinds {
+			if now.Sub(k.seen) <= apiDepMaxWait {
+				fresh = append(fresh, k)
+			}
+		}
+		if len(fresh) == 0 {
+			delete(a.recent, key)
+			continue
+		}
+		a.recent[key] = fresh
+	}
+	return records
 }
 
 // entryFor is the entry span a call with this parent belongs to, following
