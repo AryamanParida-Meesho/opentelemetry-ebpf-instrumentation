@@ -230,3 +230,74 @@ func TestAPIDepProxy_HostsThatNameAKindDifferentlyLeaveItUnjoined(t *testing.T) 
 
 	assert.Empty(t, c.adds, "never counted under another API")
 }
+
+// forwardedTo is a forward sent on with the request's own host.
+func forwardedTo(t trace2.TraceID, method, path, host string, parent byte) *request.Span {
+	s := forwarded(t, method, path, parent)
+	s.Host = host
+	return s
+}
+
+// receivedAt is a request the proxy received for host.
+func receivedAt(t trace2.TraceID, method, path, host string, id byte) *request.Span {
+	s := received(t, method, path, id)
+	s.RequestAuthority = host
+	return s
+}
+
+func TestAPIDepProxy_ForwardOfItsKindJoinsItsOwnHost(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(receivedAt(tidN(20), "GET", "/api/5.0/for-you", "app.example", 20))
+	tr.Span(receivedAt(tid(1), "GET", "/api/5.0/for-you", "web.example", 7))
+	tr.Span(forwardedTo(tid(1), "GET", "/api/5.0/for-you", "app.example", 7))
+	flush(tr)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "app.example", c.adds[0]["entry_host"])
+	assert.Equal(t, "key", c.adds[0]["join"])
+}
+
+func TestAPIDepProxy_ForwardOfItsKindAndHostKeepsItsParent(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(receivedAt(tidN(20), "GET", "/api/5.0/for-you", "app.example", 20))
+	tr.Span(receivedAt(tid(1), "GET", "/api/5.0/for-you", "web.example", 7))
+	tr.Span(forwardedTo(tid(1), "GET", "/api/5.0/for-you", "web.example", 7))
+	flush(tr)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "web.example", c.adds[0]["entry_host"])
+	assert.NotEqual(t, "key", c.adds[0]["join"])
+}
+
+func TestAPIDepProxy_ForwardToARewrittenHostKeepsItsParent(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(receivedAt(tidN(20), "GET", "/h/1", "app.example", 20))
+	tr.Span(receivedAt(tid(1), "GET", "/h/2", "web.example", 7))
+	tr.Span(forwardedTo(tid(1), "GET", "/h/2", "inner.example", 7))
+	flush(tr)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "web.example", c.adds[0]["entry_host"], "no request was sent to the rewritten host")
+	assert.NotEqual(t, "key", c.adds[0]["join"])
+}
+
+func TestAPIDepProxy_HostFromTheWireIsKept(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(receivedAt(tidN(20), "GET", "/api/5.0/for-you", "app.example", 20))
+	tr.Span(receivedAt(tid(1), "GET", "/api/5.0/for-you", "web.example", 7))
+	call := forwardedTo(tid(1), "GET", "/api/5.0/for-you", "app.example", 7)
+	call.ParentFromWire = true
+	tr.Span(call)
+	flush(tr)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "web.example", c.adds[0]["entry_host"])
+}

@@ -37,7 +37,9 @@
 // is of another kind (match key), the forward is joined to a request the proxy
 // received of its own kind, to the forward's host first (join="key"), and
 // waits for one if none is known yet; hosts that name the kind differently
-// leave it unjoined. An entry the wire's trace context decided is kept, and so
+// leave it unjoined. An entry of the forward's kind sent to another host is
+// joined the same way when the proxy receives that kind on the forward's own
+// host (a forward keeps the host it was sent to unless the proxy rewrites it). An entry the wire's trace context decided is kept, and so
 // are the calls the proxy makes on its own behalf (envoy.service.*: ext_proc,
 // rate limit, ext_authz).
 //
@@ -716,7 +718,7 @@ func (a *apiDepTracker) joinProxyForwardsLocked(records []apiDepRecord) []apiDep
 
 	kept := records[:0]
 	for _, r := range records {
-		if !forwardOfAnotherKind(&r) {
+		if !a.forwardOfAnotherKindLocked(&r) {
 			kept = append(kept, r)
 			continue
 		}
@@ -731,16 +733,29 @@ func (a *apiDepTracker) joinProxyForwardsLocked(records []apiDepRecord) []apiDep
 	return kept
 }
 
-// forwardOfAnotherKind says whether a proxy's record joins a forward to a
-// request of another kind through a trace or parent the wire did not decide.
-func forwardOfAnotherKind(r *apiDepRecord) bool {
+// forwardOfAnotherKindLocked says whether a proxy's record joins a forward,
+// through a trace or parent the wire did not decide, to a request of another
+// kind, or to one of its kind sent to another host while the proxy receives
+// that kind on the forward's own host.
+func (a *apiDepTracker) forwardOfAnotherKindLocked(r *apiDepRecord) bool {
 	switch {
 	case r.join == joinKey, r.call.parentFromWire, r.call.dstKey == "":
 		return false
 	case strings.HasPrefix(r.call.dstKey, apiDepProxyOwnPrefix):
 		return false
+	case r.call.dstKey != r.entry.key:
+		return true
+	case r.call.serverAddr == "", r.call.serverAddr == r.entry.host:
+		return false
 	}
-	return r.call.dstKey != r.entry.key
+	// A forward the proxy sent on under a host of its own choosing names no
+	// request host, and keeps the thread's request.
+	for _, k := range a.recent[r.call.dstKey] {
+		if k.entry.host == r.call.serverAddr {
+			return true
+		}
+	}
+	return false
 }
 
 // joinByKindLocked joins a forward to the latest request of its kind sent to
