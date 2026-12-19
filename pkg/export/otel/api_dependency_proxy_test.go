@@ -104,10 +104,13 @@ func TestAPIDepProxy_ParentFromTheWireIsKept(t *testing.T) {
 	call := forwarded(tid(1), "POST", "/api/1.0/notifications/pull", 7)
 	call.ParentFromWire = true
 	tr.Span(call)
+	assert.Empty(t, c.adds, "waits apiDepSettle for a request of its kind in its trace")
+	tr.sweep(testClock.Add(apiDepSettle))
 
 	require.Len(t, c.adds, 1)
 	assert.Equal(t, "POST /api/1.0/anonymous/notifications/pull", c.adds[0]["entry_api"])
 	assert.Equal(t, "span", c.adds[0]["join"])
+	assert.Empty(t, tr.wireWaiting)
 }
 
 func TestAPIDepProxy_OwnCallsKeepTheirParent(t *testing.T) {
@@ -300,4 +303,71 @@ func TestAPIDepProxy_HostFromTheWireIsKept(t *testing.T) {
 
 	require.Len(t, c.adds, 1)
 	assert.Equal(t, "web.example", c.adds[0]["entry_host"])
+}
+
+// screenCall is a forward whose wire trace context (one trace for every call
+// of an app screen) named the request with span id parent.
+func screenCall(method, path string, parent byte) *request.Span {
+	s := forwarded(tid(1), method, path, parent)
+	s.ParentFromWire = true
+	return s
+}
+
+func TestAPIDepProxy_WireTraceOfAScreenJoinsItsOwnKind(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(received(tid(1), "POST", "/api/3.0/catalogs", 7))
+	tr.Span(received(tid(1), "POST", "/api/1.0/catalogs/recommendations", 8))
+	tr.Span(screenCall("POST", "/api/1.0/catalogs/recommendations", 7))
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "POST /api/1.0/catalogs/recommendations", c.adds[0]["entry_api"])
+	assert.Equal(t, "key", c.adds[0]["join"])
+}
+
+func TestAPIDepProxy_WireTraceWaitsForItsOwnKind(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(received(tid(1), "POST", "/api/3.0/catalogs", 7))
+	// the forward completes before the request it forwards
+	tr.Span(screenCall("GET", "/api/3.0/product/dynamic", 7))
+	assert.Empty(t, c.adds, "never counted under the screen's other request")
+
+	tr.Span(received(tid(1), "GET", "/api/3.0/product/dynamic", 8))
+	tr.sweep(testClock.Add(apiDepSweepInterval))
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "GET /api/3.0/product/dynamic", c.adds[0]["entry_api"])
+	assert.Equal(t, "key", c.adds[0]["join"])
+	assert.Empty(t, tr.wireWaiting)
+}
+
+func TestAPIDepProxy_WireTraceOfItsOwnKindKeepsItsParent(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(received(tid(1), "POST", "/api/3.0/catalogs", 7))
+	tr.Span(screenCall("POST", "/api/3.0/catalogs", 7))
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "span", c.adds[0]["join"])
+	assert.Empty(t, tr.wireWaiting)
+}
+
+func TestAPIDepProxy_WireTracePrefersTheForwardsHost(t *testing.T) {
+	runningAs(t, "envoy")
+	tr, c, _ := newTestTracker()
+
+	tr.Span(receivedAt(tid(1), "POST", "/api/3.0/catalogs", "app.example", 7))
+	tr.Span(receivedAt(tid(1), "GET", "/api/5.0/for-you", "web.example", 8))
+	tr.Span(receivedAt(tid(1), "GET", "/api/5.0/for-you", "app.example", 9))
+	call := screenCall("GET", "/api/5.0/for-you", 7)
+	call.Host = "app.example"
+	tr.Span(call)
+
+	require.Len(t, c.adds, 1)
+	assert.Equal(t, "app.example", c.adds[0]["entry_host"])
+	assert.Equal(t, "key", c.adds[0]["join"])
 }

@@ -39,7 +39,12 @@
 // waits for one if none is known yet; hosts that name the kind differently
 // leave it unjoined. An entry of the forward's kind sent to another host is
 // joined the same way when the proxy receives that kind on the forward's own
-// host (a forward keeps the host it was sent to unless the proxy rewrites it). An entry the wire's trace context decided is kept, and so
+// host (a forward keeps the host it was sent to unless the proxy rewrites it).
+// A trace id from the wire can name several requests (an app that sends one
+// trace for all the calls of a screen), so a forward whose wire trace context
+// chose a request of another kind is joined to a request of its own kind in
+// the same trace (join="key"), waiting apiDepSettle for one; with none, the
+// wire's choice stands (a route that rewrites the path). An entry the wire's trace context decided is kept, and so
 // are the calls the proxy makes on its own behalf (envoy.service.*: ext_proc,
 // rate limit, ext_authz).
 //
@@ -170,6 +175,8 @@ type apiDepCall struct {
 	parented bool
 	// parentFromWire: the wire's trace context decided the parent
 	parentFromWire bool
+	// trace is the call's trace id
+	trace trace2.TraceID
 }
 
 // apiDepEntry is an entry span remembered for its trace. viaAlias marks an
@@ -261,6 +268,9 @@ type apiDepTracker struct {
 	proxy        apiDepProxyKind
 	recent       map[string][]apiDepRecent
 	proxyWaiting []apiDepCall
+	// wireWaiting holds the forwards the wire tied to a request of another
+	// kind, until a request of their own kind in their trace is known
+	wireWaiting []apiDepRecord
 }
 
 type apiDepRecent struct {
@@ -436,6 +446,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 		parented:   span.ParentSpanID.IsValid(),
 
 		parentFromWire: span.ParentFromWire,
+		trace:          span.TraceID,
 	}
 	t := a.traceLocked(span.TraceID)
 	if e := t.entryFor(call.parentID); e != nil {
@@ -718,6 +729,16 @@ func (a *apiDepTracker) joinProxyForwardsLocked(records []apiDepRecord) []apiDep
 
 	kept := records[:0]
 	for _, r := range records {
+		if wireForwardOfAnotherKind(&r) {
+			if joined, ok := a.joinInTraceLocked(r.call); ok {
+				kept = append(kept, joined)
+			} else if len(a.wireWaiting) < apiDepProxyMaxWaiting {
+				a.wireWaiting = append(a.wireWaiting, r)
+			} else {
+				kept = append(kept, r)
+			}
+			continue
+		}
 		if !a.forwardOfAnotherKindLocked(&r) {
 			kept = append(kept, r)
 			continue
@@ -731,6 +752,45 @@ func (a *apiDepTracker) joinProxyForwardsLocked(records []apiDepRecord) []apiDep
 		}
 	}
 	return kept
+}
+
+// wireForwardOfAnotherKind says whether the wire's trace context tied a
+// forward to a request of another kind.
+func wireForwardOfAnotherKind(r *apiDepRecord) bool {
+	switch {
+	case !r.call.parentFromWire, r.join == joinKey, r.call.dstKey == "":
+		return false
+	case strings.HasPrefix(r.call.dstKey, apiDepProxyOwnPrefix):
+		return false
+	}
+	return r.call.dstKey != r.entry.key
+}
+
+// joinInTraceLocked joins a forward to a request of its own kind in its own
+// trace, sent to the forward's host first.
+func (a *apiDepTracker) joinInTraceLocked(c apiDepCall) (apiDepRecord, bool) {
+	t := a.traces[c.trace]
+	if t == nil {
+		return apiDepRecord{}, false
+	}
+	var found *apiDepEntry
+	for i := range t.entries {
+		e := &t.entries[i]
+		if e.key != c.dstKey {
+			continue
+		}
+		if e.host == c.serverAddr {
+			found = e
+			break
+		}
+		if found == nil {
+			found = e
+		}
+	}
+	if found == nil {
+		return apiDepRecord{}, false
+	}
+	return apiDepRecord{entry: *found, call: c, join: joinKey}, true
 }
 
 // forwardOfAnotherKindLocked says whether a proxy's record joins a forward,
@@ -789,6 +849,20 @@ func (a *apiDepTracker) sweepProxyLocked(now time.Time) []apiDepRecord {
 	}
 
 	var records []apiDepRecord
+	wire := a.wireWaiting[:0]
+	for _, r := range a.wireWaiting {
+		if joined, ok := a.joinInTraceLocked(r.call); ok {
+			records = append(records, joined)
+			continue
+		}
+		if now.Sub(r.call.arrived) < apiDepSettle {
+			wire = append(wire, r)
+			continue
+		}
+		records = append(records, r)
+	}
+	a.wireWaiting = wire
+
 	kept := a.proxyWaiting[:0]
 	for _, c := range a.proxyWaiting {
 		if joined, ok := a.joinByKindLocked(c); ok {
