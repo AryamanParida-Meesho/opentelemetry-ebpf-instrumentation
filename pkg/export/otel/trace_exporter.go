@@ -101,6 +101,7 @@ type obiTracesExporter struct {
 	batchTimeout  time.Duration
 	workerDone    chan struct{}
 	shutdownOnce  sync.Once
+	shed          atomic.Int64
 }
 
 func (e *obiTracesExporter) Start(ctx context.Context) error {
@@ -153,6 +154,13 @@ func (e *obiTracesExporter) Shutdown(ctx context.Context) error {
 	return drainErr
 }
 
+// errTraceQueueFull keeps the text the trace receiver checks to log a full
+// queue at debug level.
+var errTraceQueueFull = errors.New("sending queue is full")
+
+// ShedSpans is how many spans enqueue has shed because the queue was full.
+func (e *obiTracesExporter) ShedSpans() int64 { return e.shed.Load() }
+
 func (e *obiTracesExporter) ConsumeTraces(ctx context.Context, traces ptrace.Traces) error {
 	if e.queue != nil {
 		return e.enqueue(ctx, traces)
@@ -165,17 +173,18 @@ func (e *obiTracesExporter) ConsumeTraces(ctx context.Context, traces ptrace.Tra
 	return e.export(ctx, traces)
 }
 
-func (e *obiTracesExporter) enqueue(ctx context.Context, traces ptrace.Traces) error {
+// enqueue hands traces to the sending queue without waiting for room. While
+// the queue is full (the endpoint is slow or unreachable and the workers are
+// busy retrying), the traces are shed and errTraceQueueFull is returned at
+// once. The pipeline that feeds this exporter therefore never waits on the
+// trace endpoint: the eBPF event buffer keeps draining, and request counts,
+// API names and hosts keep flowing to every other exporter while traces are
+// shed.
+func (e *obiTracesExporter) enqueue(_ context.Context, traces ptrace.Traces) error {
 	spans := int64(max(1, traces.SpanCount()))
-	if spans > e.queueSize {
-		return errors.New("sending queue is full")
-	}
-	waitCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(e.queueContext, cancel)
-	defer stop()
-	if err := e.queueSlots.Acquire(waitCtx, spans); err != nil {
-		return err
+	if spans > e.queueSize || !e.queueSlots.TryAcquire(spans) {
+		e.shed.Add(spans)
+		return errTraceQueueFull
 	}
 
 	e.queueMu.RLock()

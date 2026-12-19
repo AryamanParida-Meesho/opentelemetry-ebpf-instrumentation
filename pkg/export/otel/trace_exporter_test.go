@@ -163,7 +163,7 @@ func TestGRPCTraceClientRetriesStalledRequest(t *testing.T) {
 	require.EqualValues(t, 1, reporter.exports.Load())
 }
 
-func TestTraceQueueCountsSpansAndUnblocksOnShutdown(t *testing.T) {
+func TestTraceQueueCountsSpansAndShedsWhenFull(t *testing.T) {
 	cfg := otelcfg.TracesConfig{QueueSize: 2}
 	exp := newOBITracesExporter(cfg, nil, func(context.Context, ptrace.Traces) error {
 		return nil
@@ -175,19 +175,54 @@ func TestTraceQueueCountsSpansAndUnblocksOnShutdown(t *testing.T) {
 	spans.AppendEmpty()
 	require.NoError(t, exp.ConsumeTraces(context.Background(), traces))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, exp.ConsumeTraces(ctx, oneSpan()), context.DeadlineExceeded)
+	start := time.Now()
+	require.ErrorIs(t, exp.ConsumeTraces(context.Background(), oneSpan()), errTraceQueueFull)
+	require.Less(t, time.Since(start), 50*time.Millisecond, "a full queue answers at once")
+	require.Equal(t, int64(1), exp.(*obiTracesExporter).ShedSpans())
 
-	done := make(chan error, 1)
-	go func() { done <- exp.ConsumeTraces(context.Background(), oneSpan()) }()
 	require.NoError(t, exp.Shutdown(context.Background()))
-	select {
-	case err := <-done:
-		require.True(t, errors.Is(err, context.Canceled) || err.Error() == "trace exporter is shut down")
-	case <-time.After(time.Second):
-		t.Fatal("producer remained blocked after shutdown")
+	require.Error(t, exp.ConsumeTraces(context.Background(), oneSpan()))
+}
+
+// A trace endpoint that never answers (a collector that is down) must not hold
+// up the caller: every ConsumeTraces returns at once, the overflow is shed and
+// counted, and the queue takes traces again once the endpoint answers.
+func TestTraceQueueShedsWhileEndpointIsDown(t *testing.T) {
+	cfg := otelcfg.TracesConfig{QueueSize: 64, BatchMaxSize: 4, BatchTimeout: time.Millisecond}
+	release := make(chan struct{})
+	var sent atomic.Int64
+	exp := newOBITracesExporter(cfg, nil, func(ctx context.Context, traces ptrace.Traces) error {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		sent.Add(int64(traces.SpanCount()))
+		return nil
+	}, nil)
+	require.NoError(t, exp.Start(context.Background()))
+
+	const offered = 2000
+	var slowest time.Duration
+	shed := 0
+	for range offered {
+		start := time.Now()
+		err := exp.ConsumeTraces(context.Background(), oneSpan())
+		slowest = max(slowest, time.Since(start))
+		if errors.Is(err, errTraceQueueFull) {
+			shed++
+		} else {
+			require.NoError(t, err)
+		}
 	}
+	require.Less(t, slowest, 50*time.Millisecond, "no ConsumeTraces waits on the endpoint")
+	require.Positive(t, shed)
+	require.Equal(t, int64(shed), exp.(*obiTracesExporter).ShedSpans())
+
+	close(release)
+	require.Eventually(t, func() bool { return sent.Load() == int64(offered-shed) }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, exp.ConsumeTraces(context.Background(), oneSpan()), "the queue takes traces again")
+	require.NoError(t, exp.Shutdown(context.Background()))
 }
 
 func TestTraceQueueFlushesAfterPipelineCancellation(t *testing.T) {
