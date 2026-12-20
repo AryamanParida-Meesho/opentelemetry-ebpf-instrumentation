@@ -893,7 +893,7 @@ func TestValidPathRequiresAbsolutePath(t *testing.T) {
 		"/",
 	}
 	for _, p := range valid {
-		assert.True(t, validPath.MatchString(p), p)
+		assert.True(t, validPath(p), p)
 	}
 
 	invalid := []string{
@@ -904,7 +904,7 @@ func TestValidPathRequiresAbsolutePath(t *testing.T) {
 		"grpc-timeout",
 	}
 	for _, p := range invalid {
-		assert.False(t, validPath.MatchString(p), p)
+		assert.False(t, validPath(p), p)
 	}
 }
 

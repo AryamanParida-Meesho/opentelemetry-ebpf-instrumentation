@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"maps"
 	"net"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,12 +66,41 @@ const (
 	h2HpackNewConnection      = 0x4
 )
 
-var (
-	// anchored to '/': a desynced HPACK dynamic table can resolve :path to another
-	// field's value (e.g. a traceparent), which must degrade to "*", not a label
-	validPath        = regexp.MustCompile(`^/[A-Za-z0-9\-/._~]*$`)
-	validContentType = regexp.MustCompile(`^[A-Za-z\-/\+]+$`)
-)
+// validPath tells whether p is '/' followed only by A-Z a-z 0-9 - / . _ ~
+// (the same as ^/[A-Za-z0-9\-/._~]*$, without a regular expression per event).
+// Anchored to '/': a desynced HPACK dynamic table can resolve :path to another
+// field's value (e.g. a traceparent), which must degrade to "*", not a label.
+func validPath(p string) bool {
+	if p == "" || p[0] != '/' {
+		return false
+	}
+	for i := 1; i < len(p); i++ {
+		if c := p[i]; !isAlnum(c) && c != '-' && c != '/' && c != '.' && c != '_' && c != '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// validContentType tells whether v is one or more of A-Z a-z - / +
+// (the same as ^[A-Za-z\-/\+]+$).
+func validContentType(v string) bool {
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; !isAlpha(c) && c != '-' && c != '/' && c != '+' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlpha(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+
+func isAlnum(c byte) bool { return isAlpha(c) || '0' <= c && c <= '9' }
+
+func isWord(c byte) bool { return isAlnum(c) || c == '_' }
 
 type h2Connection struct {
 	hdec      *bhpack.Decoder
@@ -262,12 +290,12 @@ func handleHeaderField(hf *bhpack.HeaderField) bool {
 		if pos := strings.Index(val, "?"); pos >= 0 {
 			val = val[:pos]
 		}
-		if validPath.MatchString(val) {
+		if validPath(val) {
 			return true
 		}
 	case "content-type":
 		val := hf.Value
-		if validContentType.MatchString(val) {
+		if validContentType(val) {
 			return true
 		}
 	case "grpc-status":
@@ -903,7 +931,7 @@ func http2EventToSpanWithTP(parseContext *EBPFParseContext, pending *pendingH2Ev
 			if pos := strings.Index(path, "?"); pos >= 0 {
 				path = path[:pos]
 			}
-			if path == "" || !validPath.MatchString(path) {
+			if path == "" || !validPath(path) {
 				path = "*"
 			}
 
@@ -1298,9 +1326,34 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 	return nil
 }
 
-// grpcMethodPath matches a gRPC method path, /package.Service/Method
-// (the package is optional).
-var grpcMethodPath = regexp.MustCompile(`^/[A-Za-z_][\w.]*/[A-Za-z_]\w*$`)
+// grpcMethodPath tells whether p is a gRPC method path, /package.Service/Method
+// (the package is optional): the same as ^/[A-Za-z_][\w.]*/[A-Za-z_]\w*$.
+func grpcMethodPath(p string) bool {
+	if len(p) < 4 || p[0] != '/' {
+		return false
+	}
+	service, method, ok := strings.Cut(p[1:], "/")
+	if !ok || service == "" || method == "" {
+		return false
+	}
+	if c := service[0]; !isAlpha(c) && c != '_' {
+		return false
+	}
+	for i := 1; i < len(service); i++ {
+		if c := service[i]; !isWord(c) && c != '.' {
+			return false
+		}
+	}
+	if c := method[0]; !isAlpha(c) && c != '_' {
+		return false
+	}
+	for i := 1; i < len(method); i++ {
+		if !isWord(method[i]) {
+			return false
+		}
+	}
+	return true
+}
 
 func isGRPCContentType(contentType string) bool {
 	return strings.HasPrefix(contentType, "application/grpc")
@@ -1323,7 +1376,7 @@ func h2RequestIsGRPC(method, path, contentType string, responseGRPC, plaintext b
 		return false // gRPC is always POST
 	}
 	// no content type: guess only for a plaintext request shaped like a gRPC method
-	return plaintext && (path == "*" || grpcMethodPath.MatchString(path))
+	return plaintext && (path == "*" || grpcMethodPath(path))
 }
 
 func h2SpanIsGRPC(span request.Span) bool {
