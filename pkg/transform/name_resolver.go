@@ -257,15 +257,17 @@ func (nr *NameResolver) resolveNames(span *request.Span) {
 		span.HostName = hn
 	}
 
-	nr.logger.Debug("resolved peer names",
-		"type", span.Type,
-		"host_ip", span.Host,
-		"host_name", span.HostName,
-		"peer_ip", span.Peer,
-		"peer_name", span.PeerName,
-		"other_namespace", span.OtherNamespace,
-		"other_k8s_namespace", span.OtherK8SNamespace,
-	)
+	if nr.logger.Enabled(context.Background(), slog.LevelDebug) {
+		nr.logger.Debug("resolved peer names",
+			"type", span.Type,
+			"host_ip", span.Host,
+			"host_name", span.HostName,
+			"peer_ip", span.Peer,
+			"peer_name", span.PeerName,
+			"other_namespace", span.OtherNamespace,
+			"other_k8s_namespace", span.OtherK8SNamespace,
+		)
+	}
 }
 
 func (nr *NameResolver) resolveLocalCloudInventory(span *request.Span) {
@@ -364,7 +366,9 @@ func (nr *NameResolver) dnsResolve(svc *svc.Attrs, ip string) (string, string, s
 
 func (nr *NameResolver) resolveFromK8s(ip string) (string, string, string) {
 	name, ns, k8sNs := nr.store.ServiceNameNamespaceForIP(ip)
-	nr.logger.Debug("k8s resolve result", "ip", ip, "name", name, "namespace", ns, "k8s_namespace", k8sNs)
+	if nr.logger.Enabled(context.Background(), slog.LevelDebug) {
+		nr.logger.Debug("k8s resolve result", "ip", ip, "name", name, "namespace", ns, "k8s_namespace", k8sNs)
+	}
 	return name, ns, k8sNs
 }
 
