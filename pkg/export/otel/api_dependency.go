@@ -510,8 +510,20 @@ func (t *apiDepTrace) takeCallsUnder(span trace2.SpanID) []apiDepRecord {
 		}
 		kept = append(kept, c)
 	}
-	t.calls = kept
+	t.calls = keepCalls(t.calls, kept)
 	return records
+}
+
+// keepCalls returns the calls still waiting, reusing the list's array. Slots
+// past them are zeroed so their strings can go, and an empty list gives its
+// array back: a trace stays remembered long after its calls are attributed,
+// and its array (up to apiDepMaxCallsPerTrace calls) need not stay with it.
+func keepCalls(all, kept []apiDepCall) []apiDepCall {
+	clear(all[len(kept):])
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
 }
 
 // addLinkLocked remembers an internal span under its parent; calls already
@@ -573,7 +585,7 @@ func (a *apiDepTracker) sweep(now time.Time) {
 				kept = append(kept, c)
 			}
 		}
-		t.calls = kept
+		t.calls = keepCalls(t.calls, kept)
 		if len(t.calls) == 0 {
 			delete(a.waiting, id)
 		}

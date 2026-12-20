@@ -135,6 +135,38 @@ func TestAPIDep_JoinsEgressToEntry(t *testing.T) {
 	assert.Equal(t, "trace", got["GET /stock"]["join"])
 }
 
+func TestAPIDep_AttributedTraceGivesBackItsCalls(t *testing.T) {
+	tr, c, _ := newTestTracker()
+
+	tr.Span(clientSpan(tid(1), "/inventory", "svc-b", true))
+	tr.Span(clientSpan(tid(1), "/stock", "svc-c", false))
+	require.Len(t, tr.traces[tid(1)].calls, 2, "calls wait for their entry")
+
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	require.Len(t, tr.traces[tid(1)].calls, 1, "the call under the entry leaves the list")
+	assert.Equal(t, "GET /stock", tr.traces[tid(1)].calls[0].dstAPI)
+
+	flush(tr)
+	require.Len(t, c.adds, 2)
+	assert.Nil(t, tr.traces[tid(1)].calls, "a trace with no waiting call keeps no list")
+	assert.NotNil(t, tr.traces[tid(1)], "the trace itself stays for later calls")
+
+	// a later call of the same trace still finds the entry
+	tr.Span(clientSpan(tid(1), "/inventory", "svc-b", true))
+	require.Len(t, c.adds, 3)
+	assert.Nil(t, tr.traces[tid(1)].calls)
+}
+
+func TestAPIDep_KeepCallsZeroesTheRest(t *testing.T) {
+	all := []apiDepCall{{dstAPI: "a"}, {dstAPI: "b"}, {dstAPI: "c"}}
+	kept := append(all[:0], all[2])
+	got := keepCalls(all, kept)
+	require.Len(t, got, 1)
+	assert.Equal(t, "c", got[0].dstAPI)
+	assert.Equal(t, apiDepCall{}, all[1:3][1], "slots past the kept calls are zeroed")
+	assert.Nil(t, keepCalls(all, all[:0]))
+}
+
 func TestAPIDep_TraceIsolation(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	tr.Span(clientSpan(tid(1), "/a", "x", true))
