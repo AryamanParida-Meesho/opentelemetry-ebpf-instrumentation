@@ -219,6 +219,62 @@ func TestAPIDep_UnreadHostTakesTheHostItsAddressAndKeyCarried(t *testing.T) {
 	assert.Equal(t, "10.1.84.220", c.adds[3]["server_address"])
 }
 
+func TestAPIDep_UnreadHostKeepsItsOwnNameWhenTheKeyHadTwo(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	// /api/3/x and /api/4/x share the key GET /api/*/x; their route names differ
+	v3 := dialed(clientSpan(tid(1), "/api/3/x", "", true), "10.1.84.220", 80, "storefront-primary.prd")
+	v3.Route = "/api/3/x"
+	v4 := dialed(clientSpan(tid(1), "/api/4/x", "", true), "10.1.84.220", 80, "storefront-primary.prd")
+	v4.Route = "/api/4/x"
+	unread := dialed(clientSpan(tid(1), "/api/3/x", "", true), "10.1.84.220", 80, "")
+	unread.Route = "/api/*/x"
+	tr.Span(v3)
+	tr.Span(v4)
+	tr.Span(unread)
+	require.Len(t, c.adds, 3)
+	require.Equal(t, c.adds[0]["dst_key"], c.adds[2]["dst_key"], "the versions share one key")
+	assert.Equal(t, "storefront-primary.prd", c.adds[2]["server_address"], "the host is still the only one seen")
+	assert.Equal(t, "GET /api/*/x", c.adds[2]["dst_api"], "two names under the key: the call keeps its own")
+}
+
+func TestAPIDep_UnreadHostTakesTheNameWhenEachVersionHasItsOwnKey(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	v3 := dialed(clientSpan(tid(1), "/api/3.0/product/dynamic", "", true), "10.1.84.220", 80, "storefront-primary.prd")
+	v4 := dialed(clientSpan(tid(1), "/api/4.0/product/dynamic", "", true), "10.1.84.220", 80, "storefront-secondary.prd")
+	unread3 := dialed(clientSpan(tid(1), "/api/3.0/product/dynamic", "", true), "10.1.84.220", 80, "")
+	unread3.Route = "/api/*/product/dynamic"
+	unread4 := dialed(clientSpan(tid(1), "/api/4.0/product/dynamic", "", true), "10.1.84.220", 80, "")
+	unread4.Route = "/api/*/product/dynamic"
+	unread4.PeerPort = 40001
+	for _, s := range []*request.Span{v3, v4, unread3, unread4} {
+		tr.Span(s)
+	}
+	require.Len(t, c.adds, 4)
+	assert.NotEqual(t, c.adds[0]["dst_key"], c.adds[1]["dst_key"], "3.0 and 4.0 stay apart in the key")
+	assert.Equal(t, "storefront-primary.prd", c.adds[2]["server_address"])
+	assert.Equal(t, "GET /api/3.0/product/dynamic", c.adds[2]["dst_api"])
+	assert.Equal(t, "storefront-secondary.prd", c.adds[3]["server_address"])
+	assert.Equal(t, "GET /api/4.0/product/dynamic", c.adds[3]["dst_api"])
+}
+
+func TestAPIDep_UnnamedCallIsNeitherLearntNorNamed(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	// a gRPC call whose host was read but whose method was not
+	named := dialed(clientSpan(tid(1), "", "", true), "10.1.84.220", 80, "catalog.prd")
+	named.Type, named.Method = request.EventTypeGRPCClient, ""
+	// another call to the address with neither
+	unnamed := dialed(clientSpan(tid(1), "", "", true), "10.1.84.220", 80, "")
+	unnamed.Type, unnamed.Method = request.EventTypeGRPCClient, ""
+	tr.Span(named)
+	tr.Span(unnamed)
+	require.Len(t, c.adds, 2)
+	assert.Equal(t, "10.1.84.220", c.adds[1]["server_address"], "an unnamed call keeps its address")
+	assert.Empty(t, tr.named, "nothing is learnt from a call without a path")
+}
+
 func TestAPIDep_UnreadHostKeepsTheAddressWhenTwoHostsShareIt(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	tr.Span(serverSpan(tid(1), "/checkout"))

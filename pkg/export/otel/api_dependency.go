@@ -476,6 +476,10 @@ type apiDepNamedPeer struct {
 	host, dstAPI string
 	// mixed: two hosts came to that address with that key, so it names none
 	mixed bool
+	// namesMixed: one host gave that key two API names (a key keeps 3.0 and
+	// v3 but not a bare 3, so /api/3/x and /api/4/x share one), so a call
+	// takes the host but keeps its own name
+	namesMixed bool
 }
 
 // apiDepMaxNamedPeers bounds the addresses and keys remembered per service
@@ -531,11 +535,15 @@ func (a *apiDepTracker) unreadConnHostLocked(span *request.Span, host string) st
 // in full once per connection and refers to it by table index after, so a
 // call on a connection whose first header block went unread shows only the
 // address it dialed. When this process's readable calls to that address and
-// port with the same match key all carried one host, that host, and the API
-// name it gave the key, are the call's; with two hosts the call keeps its
-// address, and so does a connection whose keys name different hosts.
+// port with the same match key all carried one host, that host is the call's,
+// and so is the API name it gave the key while it gave only one; with two
+// hosts the call keeps its address, and so does a connection whose keys name
+// different hosts.
 func (a *apiDepTracker) nameFromPeersLocked(span *request.Span, c *apiDepCall) {
-	if c.dstKey == "" || span.Host == "" ||
+	// only a key read from the call's own path names an API: a call whose
+	// path went unread too (an unnamed "grpc" call) keys by its span name,
+	// which every unread call to the address shares
+	if c.dstKey == "" || span.Host == "" || span.Path == "" ||
 		(span.Type != request.EventTypeHTTPClient && span.Type != request.EventTypeGRPCClient) {
 		return
 	}
@@ -553,14 +561,17 @@ func (a *apiDepTracker) nameFromPeersLocked(span *request.Span, c *apiDepCall) {
 		case p.mixed:
 		case p.host != c.serverAddr:
 			a.named[k] = apiDepNamedPeer{mixed: true}
-		default:
-			p.dstAPI = c.dstAPI
+		case p.dstAPI != c.dstAPI && !p.namesMixed:
+			p.namesMixed = true
 			a.named[k] = p
 		}
 		return
 	}
 	if p, ok := a.named[k]; ok && !p.mixed && a.unreadConnHostLocked(span, p.host) != "" {
-		c.serverAddr, c.dstAPI, c.server = p.host, p.dstAPI, apiDepPlace{}
+		c.serverAddr, c.server = p.host, apiDepPlace{}
+		if !p.namesMixed {
+			c.dstAPI = p.dstAPI
+		}
 	}
 }
 
