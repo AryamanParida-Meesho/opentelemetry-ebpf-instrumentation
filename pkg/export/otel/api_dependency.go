@@ -231,7 +231,15 @@ type apiDepTracker struct {
 	now     func() time.Time
 
 	traces map[trace2.TraceID]*apiDepTrace
-	fifo   []trace2.TraceID // insertion order for capped eviction
+	// named remembers, per dialed address, port and match key, the host and
+	// API name this process's calls carried on the wire there (namedPeerKey)
+	named     map[string]apiDepNamedPeer
+	namedFIFO []string
+	// conns holds the host each connection whose host went unread was named
+	// after (connKey), so its calls agree on one
+	conns     map[string]apiDepUnreadConn
+	connsFIFO []string
+	fifo      []trace2.TraceID // insertion order for capped eviction
 	// waiting holds the traces that have calls not yet attributed.
 	waiting map[trace2.TraceID]struct{}
 	pairs   map[[4]string]struct{}
@@ -286,6 +294,8 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		entries: entries,
 		now:     time.Now,
 		traces:  map[trace2.TraceID]*apiDepTrace{},
+		named:   map[string]apiDepNamedPeer{},
+		conns:   map[string]apiDepUnreadConn{},
 		waiting: map[trace2.TraceID]struct{}{},
 		pairs:   map[[4]string]struct{}{},
 		keys:    map[[4]string]map[string]struct{}{},
@@ -448,6 +458,7 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 		parentFromWire: span.ParentFromWire,
 		trace:          span.TraceID,
 	}
+	a.nameFromPeersLocked(span, &call)
 	t := a.traceLocked(span.TraceID)
 	if e := t.entryFor(call.parentID); e != nil {
 		return []apiDepRecord{{entry: *e, call: call, join: joinSpan}}
@@ -457,6 +468,100 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 		a.waiting[span.TraceID] = struct{}{}
 	}
 	return nil
+}
+
+// apiDepNamedPeer is the host, and the API name under it, that one dialed
+// address, port and match key carried on the wire.
+type apiDepNamedPeer struct {
+	host, dstAPI string
+	// mixed: two hosts came to that address with that key, so it names none
+	mixed bool
+}
+
+// apiDepMaxNamedPeers bounds the addresses and keys remembered per service
+// instance (a few hundred bytes each).
+const apiDepMaxNamedPeers = 1024
+
+func namedPeerKey(span *request.Span, dstKey string) string {
+	return span.Host + " " + strconv.Itoa(span.HostPort) + " " + dstKey
+}
+
+// apiDepUnreadConn is the host a connection whose host went unread was named
+// after. A connection carries one host (a proxy pools connections per
+// upstream cluster, and a cluster sends one host), so when two of its keys
+// name different hosts, the names learnt for its address are not its own and
+// it keeps its address.
+type apiDepUnreadConn struct {
+	host     string
+	conflict bool
+}
+
+func connKey(span *request.Span) string {
+	return span.Peer + " " + strconv.Itoa(span.PeerPort) + " " + span.Host + " " + strconv.Itoa(span.HostPort)
+}
+
+// unreadConnHostLocked returns the host the call's connection takes for a key
+// whose address names host, or "" when the connection's keys disagree.
+func (a *apiDepTracker) unreadConnHostLocked(span *request.Span, host string) string {
+	if span.PeerPort == 0 {
+		return ""
+	}
+	k := connKey(span)
+	c, ok := a.conns[k]
+	switch {
+	case !ok:
+		if len(a.connsFIFO) >= apiDepMaxNamedPeers {
+			delete(a.conns, a.connsFIFO[0])
+			a.connsFIFO = a.connsFIFO[1:]
+		}
+		a.connsFIFO = append(a.connsFIFO, k)
+		a.conns[k] = apiDepUnreadConn{host: host}
+		return host
+	case c.conflict:
+		return ""
+	case c.host != host:
+		a.conns[k] = apiDepUnreadConn{conflict: true}
+		return ""
+	}
+	return host
+}
+
+// nameFromPeersLocked names a call whose host is not on the wire after the
+// calls of the same process that carried one. An HTTP/2 client sends a host
+// in full once per connection and refers to it by table index after, so a
+// call on a connection whose first header block went unread shows only the
+// address it dialed. When this process's readable calls to that address and
+// port with the same match key all carried one host, that host, and the API
+// name it gave the key, are the call's; with two hosts the call keeps its
+// address, and so does a connection whose keys name different hosts.
+func (a *apiDepTracker) nameFromPeersLocked(span *request.Span, c *apiDepCall) {
+	if c.dstKey == "" || span.Host == "" ||
+		(span.Type != request.EventTypeHTTPClient && span.Type != request.EventTypeGRPCClient) {
+		return
+	}
+	k := namedPeerKey(span, c.dstKey)
+	if c.serverAddr != apiDepHost(request.HostWithoutPort(request.DialedAddr(span))) {
+		p, ok := a.named[k]
+		switch {
+		case !ok:
+			if len(a.namedFIFO) >= apiDepMaxNamedPeers {
+				delete(a.named, a.namedFIFO[0])
+				a.namedFIFO = a.namedFIFO[1:]
+			}
+			a.namedFIFO = append(a.namedFIFO, k)
+			a.named[k] = apiDepNamedPeer{host: c.serverAddr, dstAPI: c.dstAPI}
+		case p.mixed:
+		case p.host != c.serverAddr:
+			a.named[k] = apiDepNamedPeer{mixed: true}
+		default:
+			p.dstAPI = c.dstAPI
+			a.named[k] = p
+		}
+		return
+	}
+	if p, ok := a.named[k]; ok && !p.mixed && a.unreadConnHostLocked(span, p.host) != "" {
+		c.serverAddr, c.dstAPI, c.server = p.host, p.dstAPI, apiDepPlace{}
+	}
 }
 
 func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace, key string) ([]apiDepRecord, *apiDepEntry) {

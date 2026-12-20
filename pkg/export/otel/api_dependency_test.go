@@ -167,6 +167,81 @@ func TestAPIDep_KeepCallsZeroesTheRest(t *testing.T) {
 	assert.Nil(t, keepCalls(all, all[:0]))
 }
 
+func dialed(s *request.Span, ip string, port int, authority string) *request.Span {
+	s.Host, s.HostPort, s.RequestAuthority = ip, port, authority
+	s.Peer, s.PeerPort = "10.9.9.9", 40000
+	return s
+}
+
+func onConn(s *request.Span, localPort int) *request.Span {
+	s.PeerPort = localPort
+	return s
+}
+
+func TestAPIDep_UnreadConnectionWhoseKeysNameTwoHostsKeepsTheAddress(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	// readable connections: /a/ goes to primary, /g/ to recommendation
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, "primary"), 1))
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/g", "", true), "10.1.84.220", 80, "recommendation"), 2))
+	// an unread connection carries /a/ and /g/: one host, so the names learnt
+	// for /g/ (or /a/) are not its own
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 3))
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/g", "", true), "10.1.84.220", 80, ""), 3))
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 3))
+	// another unread connection with /a/ only takes primary
+	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 4))
+	require.Len(t, c.adds, 6)
+	assert.Equal(t, "primary", c.adds[2]["server_address"], "the first key a connection shows is named")
+	assert.Equal(t, "10.1.84.220", c.adds[3]["server_address"])
+	assert.Equal(t, "10.1.84.220", c.adds[4]["server_address"], "after a disagreement the connection keeps its address")
+	assert.Equal(t, "primary", c.adds[5]["server_address"])
+}
+
+func TestAPIDep_UnreadHostTakesTheHostItsAddressAndKeyCarried(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+
+	// a readable call names the host; one on a connection whose host went
+	// unread shows only the address
+	tr.Span(dialed(clientSpan(tid(1), "/product", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/product", "", true), "10.1.84.220", 80, ""))
+	// another key to the same address was never named
+	tr.Span(dialed(clientSpan(tid(1), "/cart", "", true), "10.1.84.220", 80, ""))
+	// the same key to another port was never named
+	tr.Span(dialed(clientSpan(tid(1), "/product", "", true), "10.1.84.220", 8080, ""))
+	require.Len(t, c.adds, 4)
+	assert.Equal(t, "storefront-primary.prd", c.adds[0]["server_address"])
+	assert.Equal(t, "storefront-primary.prd", c.adds[1]["server_address"])
+	assert.Equal(t, c.adds[0]["dst_api"], c.adds[1]["dst_api"])
+	assert.NotContains(t, c.adds[1], "server_workload")
+	assert.Equal(t, "10.1.84.220", c.adds[2]["server_address"])
+	assert.Equal(t, "10.1.84.220", c.adds[3]["server_address"])
+}
+
+func TestAPIDep_UnreadHostKeepsTheAddressWhenTwoHostsShareIt(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-recommendation.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, ""))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
+	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, ""))
+	require.Len(t, c.adds, 5)
+	assert.Equal(t, "10.1.84.220", c.adds[2]["server_address"])
+	assert.Equal(t, "10.1.84.220", c.adds[4]["server_address"], "two hosts once seen: the address names neither")
+}
+
+func TestAPIDep_NamedPeersStayBounded(t *testing.T) {
+	tr, _, _ := newTestTracker()
+	tr.Span(serverSpan(tid(1), "/checkout"))
+	for i := 0; i < apiDepMaxNamedPeers+10; i++ {
+		tr.Span(dialed(clientSpan(tid(1), "/p", "", true), "10.0.0.1", 1000+i, "svc"))
+	}
+	assert.Len(t, tr.named, apiDepMaxNamedPeers)
+	assert.Len(t, tr.namedFIFO, apiDepMaxNamedPeers)
+}
+
 func TestAPIDep_TraceIsolation(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	tr.Span(clientSpan(tid(1), "/a", "x", true))
