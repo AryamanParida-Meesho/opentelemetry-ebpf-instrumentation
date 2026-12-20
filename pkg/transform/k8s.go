@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"sync"
 	"time"
 
@@ -216,6 +217,8 @@ type metadataDecorator struct {
 	clusterName string
 	input       <-chan []request.Span
 	output      *msg.Queue[[]request.Span]
+	// attrs is read and written only by nodeLoop's goroutine
+	attrs kubeAttrsCache
 }
 
 func (md *metadataDecorator) nodeLoop(ctx context.Context) {
@@ -232,7 +235,7 @@ func (md *metadataDecorator) nodeLoop(ctx context.Context) {
 
 func (md *metadataDecorator) do(span *request.Span) {
 	if podMeta, containerName := md.store.PodContainerByPIDNs(span.Pid.Namespace, span.Pid.HostPID); podMeta != nil {
-		applyKubeMetadata(md.store, &span.Service, podMeta, md.clusterName, containerName)
+		md.applyCached(&span.Service, podMeta, containerName)
 	} else if span.Service.Metadata == nil {
 		// do not leave the service attributes map as nil
 		span.Service.Metadata = map[attr.Name]string{}
@@ -536,7 +539,26 @@ func applyKubeMetadata(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMet
 		klog().Debug("pod metadata for is nil. Ignoring decoration", "meta", meta)
 		return false
 	}
-	topOwner := ikube.TopOwner(meta.Meta.Pod)
+	applyKubeIdentity(store, s, meta, containerName)
+	// Service Instance ID follows OTEL collector conventions (grafana/k8s-monitoring-helm#942)
+	s.UID.Instance = meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName
+	s.Metadata = kubeMetadataMap(s.Metadata, meta, clusterName, containerName)
+	return true
+}
+
+// applyCached decorates like applyKubeMetadata, sharing one attribute map
+// (and instance name) among all the spans of a container.
+func (md *metadataDecorator) applyCached(s *svc.Attrs, meta *ikube.CachedObjMeta, containerName string) {
+	if meta.Meta.Pod == nil {
+		klog().Debug("pod metadata for is nil. Ignoring decoration", "meta", meta)
+		return
+	}
+	applyKubeIdentity(md.store, s, meta, containerName)
+	s.UID.Instance, s.Metadata = md.attrs.get(s.Metadata, meta, md.clusterName, containerName)
+}
+
+// applyKubeIdentity sets the service name, namespace and host name from the pod.
+func applyKubeIdentity(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMeta, containerName string) {
 	name, namespace := store.ServiceNameNamespaceForMetadata(meta.Meta, containerName)
 	if s.AutoName() {
 		s.UID.Name = name
@@ -544,19 +566,16 @@ func applyKubeMetadata(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMet
 	if s.UID.Namespace == "" || s.AutoNamespace() {
 		s.UID.Namespace = namespace
 	}
-	// overriding the Instance here will avoid reusing the OTEL resource reporter
-	// if the application/process was discovered and reported information
-	// before the kubernetes metadata was available
-	// (related issue: https://github.com/grafana/beyla/issues/1124)
-	// Service Instance ID is set according to OTEL collector conventions:
-	// (related issue: https://github.com/grafana/k8s-monitoring-helm/issues/942)
-	s.UID.Instance = meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName
+	s.HostName = meta.Meta.Name
+}
 
+// kubeMetadataMap returns a new map with the process attributes in src plus the
+// pod, container, owner and resource attributes.
+func kubeMetadataMap(src map[attr.Name]string, meta *ikube.CachedObjMeta, clusterName, containerName string) map[attr.Name]string {
+	topOwner := ikube.TopOwner(meta.Meta.Pod)
 	// sized for the pod and owner entries below, so it is built without growing
-	m := make(map[attr.Name]string, len(s.Metadata)+len(meta.OTELResourceMeta)+12)
-	if s.Metadata != nil {
-		maps.Copy(m, s.Metadata)
-	}
+	m := make(map[attr.Name]string, len(src)+len(meta.OTELResourceMeta)+12)
+	maps.Copy(m, src)
 	m[attr.K8sNamespaceName] = meta.Meta.Namespace
 	m[attr.K8sPodName] = meta.Meta.Name
 	m[attr.K8sContainerName] = containerName
@@ -582,10 +601,55 @@ func applyKubeMetadata(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMet
 	}
 
 	maps.Copy(m, meta.OTELResourceMeta)
+	return m
+}
 
-	s.Metadata = m
-	s.HostName = meta.Meta.Name
-	return true
+// kubeAttrsMax bounds the containers kubeAttrsCache remembers: a node runs far
+// fewer, and the cache starts over when pod churn fills it.
+const kubeAttrsMax = 2048
+
+// kubeAttrsCache keeps, for each container, the attribute map and instance name
+// its spans get. Each map is built once from the pod record and the process
+// attributes, and shared read-only by those spans: no later pipeline stage
+// writes into a span's service metadata. A pod change brings a new pod record,
+// and a process attribute change a new or longer map, so either builds anew.
+type kubeAttrsCache struct {
+	entries map[kubeAttrsKey]kubeAttrsEntry
+}
+
+type kubeAttrsKey struct {
+	meta      *ikube.CachedObjMeta
+	container string
+}
+
+type kubeAttrsEntry struct {
+	src      map[attr.Name]string
+	srcLen   int
+	cluster  string
+	instance string
+	built    map[attr.Name]string
+}
+
+func (c *kubeAttrsCache) get(src map[attr.Name]string, meta *ikube.CachedObjMeta, clusterName, containerName string) (string, map[attr.Name]string) {
+	k := kubeAttrsKey{meta: meta, container: containerName}
+	if e, ok := c.entries[k]; ok && sameMap(e.src, src) && e.srcLen == len(src) && e.cluster == clusterName {
+		return e.instance, e.built
+	}
+	if c.entries == nil || len(c.entries) >= kubeAttrsMax {
+		c.entries = make(map[kubeAttrsKey]kubeAttrsEntry, 64)
+	}
+	e := kubeAttrsEntry{
+		src: src, srcLen: len(src), cluster: clusterName,
+		instance: meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName,
+		built:    kubeMetadataMap(src, meta, clusterName, containerName),
+	}
+	c.entries[k] = e
+	return e.instance, e.built
+}
+
+// sameMap tells whether a and b are the same map (not just equal contents).
+func sameMap(a, b map[attr.Name]string) bool {
+	return reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer()
 }
 
 func OwnerLabelName(kind string) attr.Name {
