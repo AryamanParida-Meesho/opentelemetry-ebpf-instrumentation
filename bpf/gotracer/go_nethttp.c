@@ -444,6 +444,13 @@ int GUARDED_PROG(obi_uprobe_readRequestStart, struct pt_regs *, ctx) {
     go_addr_key_t g_key = {};
     go_addr_key_from_id(&g_key, goroutine_addr);
 
+    if (g_go_kprobe_goroutines) {
+        // without the ServeHTTP return probe, a connection's next request is the end of its previous one:
+        // its header trace id and its trace stay until here, and must not reach the new request
+        bpf_map_delete_elem(&ongoing_http_server_requests, &g_key);
+        bpf_map_delete_elem(&go_trace_map, &g_key);
+    }
+
     http_server_connection_t *existing = bpf_map_lookup_elem(&ongoing_server_connections, &g_key);
 
     // Populate connection info if: no entry exists yet, OR the entry was created by connServe

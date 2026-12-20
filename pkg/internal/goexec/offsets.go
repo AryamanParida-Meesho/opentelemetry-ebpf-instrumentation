@@ -27,6 +27,23 @@ type FuncOffsets struct {
 	CallTargets []uint64
 	PadStart    uint64
 	PadOffset   uint64
+	// EmulatedStart is the stack-check jump (FindEmulatedStartOffset), 0 when absent
+	EmulatedStart uint64
+	// CallSites are, for each direct call to the function found in the executable, the first instruction after
+	// the call that the kernel emulates (no single-step), with the register holding the callee's first result
+	// there; filled only for functions named in OTEL_EBPF_GO_PROBES_CALLSITE_RETURNS (FindCallSiteReturns)
+	CallSites []CallSite
+}
+
+// CallSite is a place where a return probe sees the same state as at the callee's RET: every register but
+// the flags, SP and those written between the call and Offset keeps its value, and Reg ("AX", "BX" or "")
+// holds the callee's first result.
+type CallSite struct {
+	Offset uint64
+	Reg    string
+	// Pristine: no general register is written between the call and Offset, so every result register
+	// still holds what the callee returned
+	Pristine bool
 }
 
 type FieldOffsets map[GoOffset]any

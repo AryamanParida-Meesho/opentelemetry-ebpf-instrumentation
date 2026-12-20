@@ -237,6 +237,9 @@ func (i *Instrumenter) instrumentedEventLoop(ctx context.Context, processEvents 
 					pt.Tracer.Run(ctx, i.ebpfEventContext, i.tracesInput)
 				})
 			}
+			if pt.TracerOnly {
+				return
+			}
 			i.handleAndDispatchProcessEvent(exec.ProcessEvent{Type: exec.ProcessEventCreated, File: pt.FileInfo})
 		case discover.EventDeleted:
 			dp := ev.Obj

@@ -23,6 +23,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -562,6 +563,8 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	m["kafka_max_captured_bytes"] = p.cfg.BufferSizes.Kafka
 	m["postgres_max_captured_bytes"] = p.cfg.BufferSizes.Postgres
 	m["max_transaction_time"] = uint64(p.cfg.MaxTransactionTime.Nanoseconds())
+	// test option: the kernel probes make the Go process's spans, the uprobes that end requests are off
+	m["g_go_kprobe_goroutines"] = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
 	// pid_samplers is keyed by the pid OBI's /proc numbers a process with
 	maps.Copy(m, ebpfcommon.PIDFilterConstants())
 
@@ -1810,8 +1813,12 @@ func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc {
 	m := map[string][]*ebpfcommon.ProbeDesc{
 		// Go runtime
 		"runtime.newproc1": {{
-			Start: p.bpfObjects.ObiUprobeRuntimeNewproc1,
-			End:   p.bpfObjects.ObiUprobeRuntimeNewproc1Return,
+			Start:       p.bpfObjects.ObiUprobeRuntimeNewproc1,
+			End:         p.bpfObjects.ObiUprobeRuntimeNewproc1Return,
+			CallSiteReg: "AX",
+		}, { // call sites where the new goroutine has moved to BX (runtime.newproc.func1 before runqput)
+			End:         p.bpfObjects.ObiUprobeRuntimeNewproc1ReturnBx,
+			CallSiteReg: "BX",
 		}},
 		// Go net/http
 		"net/http.serverHandler.ServeHTTP": {{
@@ -2198,18 +2205,29 @@ func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc {
 		}
 	}
 
+	// test option OTEL_EBPF_GO_KPROBE_SPANS=true (Go processes also traced by the kernel probes): the uprobes
+	// that end server requests are left out, so a goroutine's exit ends the request it served
+	if os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true" {
+		m["runtime.goexit1"] = []*ebpfcommon.ProbeDesc{{
+			Start: p.bpfObjects.ObiUprobeRuntimeGoexit1,
+		}}
+	}
+
 	if p.goChannelLinkProbesEnabled() {
 		m[goChannelLinkProbeSymbols[0]] = []*ebpfcommon.ProbeDesc{{
-			Start: p.bpfObjects.ObiUprobeRuntimeChansend1,
-			End:   p.bpfObjects.ObiUprobeRuntimeChansend1Return,
+			Start:       p.bpfObjects.ObiUprobeRuntimeChansend1,
+			End:         p.bpfObjects.ObiUprobeRuntimeChansend1Return,
+			CallSiteReg: "any", // the return reads only the goroutine
 		}}
 		m[goChannelLinkProbeSymbols[1]] = []*ebpfcommon.ProbeDesc{{
-			Start: p.bpfObjects.ObiUprobeRuntimeChanrecv1,
-			End:   p.bpfObjects.ObiUprobeRuntimeChanrecv1Return,
+			Start:       p.bpfObjects.ObiUprobeRuntimeChanrecv1,
+			End:         p.bpfObjects.ObiUprobeRuntimeChanrecv1Return,
+			CallSiteReg: "any", // the return reads only the goroutine
 		}}
 		m[goChannelLinkProbeSymbols[2]] = []*ebpfcommon.ProbeDesc{{
-			Start: p.bpfObjects.ObiUprobeRuntimeChanrecv2,
-			End:   p.bpfObjects.ObiUprobeRuntimeChanrecv2Return,
+			Start:       p.bpfObjects.ObiUprobeRuntimeChanrecv2,
+			End:         p.bpfObjects.ObiUprobeRuntimeChanrecv2Return,
+			CallSiteReg: "any", // the return reads only the goroutine
 		}}
 	}
 
@@ -2273,38 +2291,98 @@ func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc {
 
 	if p.headerPropagationEnabled() {
 		m["net/http.Header.writeSubset"] = []*ebpfcommon.ProbeDesc{{
-			Start: p.bpfObjects.ObiUprobeWriteSubset,        // http 1.x context propagation
-			End:   p.bpfObjects.ObiUprobeWriteSubsetReturns, // inject only if no traceparent present
+			Start:       p.bpfObjects.ObiUprobeWriteSubset,        // http 1.x context propagation
+			End:         p.bpfObjects.ObiUprobeWriteSubsetReturns, // inject only if no traceparent present
+			CallSiteReg: "any",
 		}}
 		m["golang.org/x/net/http2.(*Framer).WriteHeaders"] = []*ebpfcommon.ProbeDesc{
 			{ // http2 context propagation
-				Start: p.bpfObjects.ObiUprobeGolangHttp2FramerWriteHeaders,
-				End:   p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+				Start:       p.bpfObjects.ObiUprobeGolangHttp2FramerWriteHeaders,
+				End:         p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+				CallSiteReg: "any",
 			},
 			{ // for grpc
-				Start: p.bpfObjects.ObiUprobeGrpcFramerWriteHeaders,
-				End:   p.bpfObjects.ObiUprobeGrpcFramerWriteHeadersReturns,
+				Start:       p.bpfObjects.ObiUprobeGrpcFramerWriteHeaders,
+				End:         p.bpfObjects.ObiUprobeGrpcFramerWriteHeadersReturns,
+				CallSiteReg: "any",
 			},
 		}
 		m["golang.org/x/net/http2.(*Framer).WriteContinuation"] = []*ebpfcommon.ProbeDesc{{
-			Start: p.bpfObjects.ObiUprobeH2FramerWriteContinuation,
-			End:   p.bpfObjects.ObiUprobeH2FramerWriteContinuationReturns,
+			Start:       p.bpfObjects.ObiUprobeH2FramerWriteContinuation,
+			End:         p.bpfObjects.ObiUprobeH2FramerWriteContinuationReturns,
+			CallSiteReg: "any",
 		}}
 		m["net/http.(*http2Framer).WriteHeaders"] = []*ebpfcommon.ProbeDesc{{ // http2 context propagation
-			Start: p.bpfObjects.ObiUprobeNetHttp2FramerWriteHeaders,
-			End:   p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+			Start:       p.bpfObjects.ObiUprobeNetHttp2FramerWriteHeaders,
+			End:         p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+			CallSiteReg: "any",
 		}}
 		m["net/http/internal/http2.(*Framer).WriteHeaders"] = []*ebpfcommon.ProbeDesc{{
-			Start: p.bpfObjects.ObiUprobeNetHttp2FramerWriteHeaders,
-			End:   p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+			Start:       p.bpfObjects.ObiUprobeNetHttp2FramerWriteHeaders,
+			End:         p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+			CallSiteReg: "any",
 		}}
 		// Bridges request state to the version-specific loopyWriter ownership
 		// probe selected atomically below.
 		m["google.golang.org/grpc/internal/transport.(*http2Client).createHeaderFields"] = []*ebpfcommon.ProbeDesc{{
-			End: p.bpfObjects.ObiUprobeGrpcHttp2ClientCreateHeaderFieldsReturns,
+			End:         p.bpfObjects.ObiUprobeGrpcHttp2ClientCreateHeaderFieldsReturns,
+			CallSiteReg: "AX",
 		}}
 	}
 
+	return dropGoProbeEnds(skipGoProbes(m, os.Getenv(goProbesSkipEnv)), os.Getenv(goProbesNoEndEnv))
+}
+
+// goProbesSkipEnv names Go functions that get no probe: comma-separated
+// symbol names, or prefixes ending in '*'. It lets one binary run with any
+// subset of the Go probes, to measure what each costs the instrumented app.
+const goProbesSkipEnv = "OTEL_EBPF_GO_PROBES_SKIP"
+
+// goProbesNoEndEnv names Go functions (same syntax as goProbesSkipEnv) that
+// keep only their entry probe: no probe on their return instructions.
+const goProbesNoEndEnv = "OTEL_EBPF_GO_PROBES_NO_END"
+
+// dropGoProbeEnds removes the return probes of the functions list names, and
+// the whole entry when nothing is left to attach.
+func dropGoProbeEnds(m map[string][]*ebpfcommon.ProbeDesc, list string) map[string][]*ebpfcommon.ProbeDesc {
+	matched := skipGoProbes(maps.Clone(m), list)
+	for name, descs := range m {
+		if _, kept := matched[name]; kept {
+			continue
+		}
+		var left []*ebpfcommon.ProbeDesc
+		for _, d := range descs {
+			// a return-only probe goes; the others keep their start. Before the eBPF objects load
+			// (offset discovery) every program is nil, and the symbol must still be listed.
+			endOnly := d.Start == nil && d.End != nil
+			d.End = nil
+			if !endOnly {
+				left = append(left, d)
+			}
+		}
+		if len(left) == 0 {
+			delete(m, name)
+		} else {
+			m[name] = left
+		}
+	}
+	return m
+}
+
+// skipGoProbes removes the probes on the functions list names.
+func skipGoProbes(m map[string][]*ebpfcommon.ProbeDesc, list string) map[string][]*ebpfcommon.ProbeDesc {
+	for _, s := range strings.Split(list, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		prefix, isPrefix := strings.CutSuffix(s, "*")
+		for name := range m {
+			if name == s || (isPrefix && strings.HasPrefix(name, prefix)) {
+				delete(m, name)
+			}
+		}
+	}
 	return m
 }
 
@@ -2353,8 +2431,9 @@ func (p *Tracer) GoProbeGroups() []ebpfcommon.GoProbeGroup {
 					{
 						Symbol: goHTTP2FlushProbeSymbols[4],
 						Probe: &ebpfcommon.ProbeDesc{
-							Start: p.bpfObjects.ObiUprobeHttp2FramerWriteContinuation,
-							End:   p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+							Start:       p.bpfObjects.ObiUprobeHttp2FramerWriteContinuation,
+							End:         p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+							CallSiteReg: "any",
 						},
 					},
 					{
@@ -2383,8 +2462,9 @@ func (p *Tracer) GoProbeGroups() []ebpfcommon.GoProbeGroup {
 					{
 						Symbol: goHTTP2FlushProbeSymbols[7],
 						Probe: &ebpfcommon.ProbeDesc{
-							Start: p.bpfObjects.ObiUprobeHttp2FramerWriteContinuation,
-							End:   p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+							Start:       p.bpfObjects.ObiUprobeHttp2FramerWriteContinuation,
+							End:         p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+							CallSiteReg: "any",
 						},
 					},
 					{

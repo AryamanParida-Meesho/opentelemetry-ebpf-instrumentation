@@ -5,12 +5,14 @@ package goexec // import "go.opentelemetry.io/obi/pkg/internal/goexec"
 
 import (
 	"bytes"
+	"cmp"
 	"debug/elf"
 	"debug/gosym"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 
@@ -130,8 +132,89 @@ func (in *inspection) instrumentationPoints(funcNames []string) (map[string][]Fu
 			storeFunctionOffset(allOffsets, candidate.requestedName, offs)
 		}
 	}
+	if wanted := callSiteReturnFuncs(); len(wanted) > 0 {
+		addCallSiteReturns(elfF, symTab, allOffsets, wanted, ilog)
+	}
 
 	return allOffsets, nil
+}
+
+// callSiteReturnsEnv lists (comma separated) the Go functions whose return probes run at their direct call
+// sites (FuncOffsets.CallSites) instead of at their RET instructions (test option).
+const callSiteReturnsEnv = "OTEL_EBPF_GO_PROBES_CALLSITE_RETURNS"
+
+func callSiteReturnFuncs() map[string]bool {
+	wanted := map[string]bool{}
+	for _, name := range strings.Split(os.Getenv(callSiteReturnsEnv), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			wanted[name] = true
+		}
+	}
+	return wanted
+}
+
+// addCallSiteReturns fills CallSites for the wanted functions: it scans the executable segment for CALL
+// rel32 instructions aimed at each function and decodes every function holding one, so only real
+// instruction boundaries count.
+func addCallSiteReturns(elfF *elf.File, symTab *gosym.Table, all map[string][]FuncOffsets, wanted map[string]bool, ilog *slog.Logger) {
+	var prog *elf.Prog
+	for _, p := range elfF.Progs {
+		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 {
+			prog = p
+			break
+		}
+	}
+	if prog == nil {
+		return
+	}
+	text := make([]byte, prog.Filesz)
+	if _, err := prog.ReadAt(text, 0); err != nil {
+		ilog.Debug("call site returns: reading text", "error", err)
+		return
+	}
+	funcs := slices.Clone(symTab.Funcs)
+	slices.SortFunc(funcs, func(a, b gosym.Func) int { return cmp.Compare(a.Entry, b.Entry) })
+	for name, list := range all {
+		if !wanted[name] {
+			continue
+		}
+		for i := range list {
+			target := list[i].Start
+			targetVA := int64(target) - int64(prog.Off) + int64(prog.Vaddr)
+			decoded := map[int]bool{}
+			for pos := 0; pos+5 <= len(text); pos++ {
+				if text[pos] != 0xe8 {
+					continue
+				}
+				rel := int64(int32(binary.LittleEndian.Uint32(text[pos+1:])))
+				if int64(prog.Vaddr)+int64(pos)+5+rel != targetVA {
+					continue
+				}
+				va := prog.Vaddr + uint64(pos)
+				fi, _ := slices.BinarySearchFunc(funcs, va, func(f gosym.Func, v uint64) int {
+					switch {
+					case f.End <= v:
+						return -1
+					case f.Entry > v:
+						return 1
+					}
+					return 0
+				})
+				if fi >= len(funcs) || funcs[fi].Entry > va || va >= funcs[fi].End || decoded[fi] {
+					continue
+				}
+				decoded[fi] = true
+				f := funcs[fi]
+				if f.End-prog.Vaddr > uint64(len(text)) {
+					continue
+				}
+				sites := FindCallSiteReturns(f.Entry-prog.Vaddr+prog.Off, text[f.Entry-prog.Vaddr:f.End-prog.Vaddr], target)
+				list[i].CallSites = append(list[i].CallSites, sites...)
+				ilog.Debug("call site returns", "function", name, "caller", f.Name, "sites", sites)
+			}
+		}
+		all[name] = list
+	}
 }
 
 func requestedFunctionName(rawName string, functions map[string]struct{}) (string, bool, bool) {
@@ -285,11 +368,12 @@ func analyzeFunctionOffsets(baseOffset uint64, data []byte) (FuncOffsets, error)
 	}
 
 	return FuncOffsets{
-		Start:       baseOffset,
-		Returns:     returns,
-		CallTargets: callTargets,
-		PadStart:    padStart,
-		PadOffset:   padOffset,
+		Start:         baseOffset,
+		Returns:       returns,
+		CallTargets:   callTargets,
+		PadStart:      padStart,
+		PadOffset:     padOffset,
+		EmulatedStart: FindEmulatedStartOffset(baseOffset, data),
 	}, nil
 }
 

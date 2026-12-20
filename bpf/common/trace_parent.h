@@ -319,6 +319,23 @@ static __always_inline void delete_go_trace_info(const lw_thread_t lw_thread, co
     bpf_map_delete_elem(&go_trace_map, &g_key);
 }
 
+// The goroutine of the calling thread: Go keeps it in R14 (amd64) or R28 (arm64), and the syscall
+// path from Go code to the kernel does not change that register.
+static __always_inline lw_thread_t current_user_goroutine(void) {
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(task);
+    if (!regs) {
+        return k_lw_thread_none;
+    }
+#if defined(__TARGET_ARCH_x86)
+    return (lw_thread_t)BPF_CORE_READ(regs, r14);
+#elif defined(__TARGET_ARCH_arm64)
+    return (lw_thread_t)BPF_CORE_READ(regs, regs[28]);
+#else
+    return k_lw_thread_none;
+#endif
+}
+
 // Only used for Go generic support, e.g Go fiber, when we handle the requests using the
 // generic protocol parsers.
 static __always_inline tp_info_pid_t *find_go_parent_trace(const lw_thread_t lw_thread,
@@ -381,6 +398,18 @@ static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_inf
         if (parent_trace_matches(go_parent, wire_tp)) {
             return go_parent;
         }
+    } else if (g_go_kprobe_goroutines && !wire_tp && get_offsets_table()) {
+        // a call of a Go process without a trace id on the wire (Redis, SQL, ...) belongs to the request its
+        // goroutine, or the goroutine's creators, serve. With none known it has no parent: the thread under a
+        // goroutine runs many goroutines in turn, so the request it last saw is no evidence.
+        const lw_thread_t goroutine = current_user_goroutine();
+        if (goroutine != k_lw_thread_none) {
+            tp_info_pid_t *go_parent = find_go_parent_trace(goroutine, pid_from_pid_tgid(pid_tgid));
+            if (go_parent) {
+                return go_parent;
+            }
+        }
+        return NULL;
     }
 
     u8 allow_parent_fallback = 1;

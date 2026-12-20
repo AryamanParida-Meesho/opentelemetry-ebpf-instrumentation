@@ -293,6 +293,7 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 
 	m["g_bpf_debug"] = p.cfg.EBPF.BpfDebug
 	m["g_h2_whole_header_blocks"] = p.cfg.EBPF.HTTP2WholeHeaderBlocks
+	m["g_go_kprobe_goroutines"] = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
 	// a fixed array in the kernel; the config validates the count
 	var skipLoopbackPorts [8]uint16
 	copy(skipLoopbackPorts[:], p.cfg.EBPF.SkipLoopbackPorts)

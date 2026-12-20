@@ -308,6 +308,9 @@ func (ta *traceAttacher) getTracer(ctx context.Context, ie *ebpf.Instrumentable)
 			}
 		} else {
 			ta.monitorPIDs(ctx, ta.reusableGoTracer, ie)
+			if goKprobeSpans {
+				ta.alsoKprobes(ctx, ie)
+			}
 		}
 		// allowing the tracer to forward traces from the new PID and its children processes
 		ta.monitorPIDs(ctx, tracer, ie)
@@ -425,10 +428,46 @@ func (ta *traceAttacher) getTracer(ctx context.Context, ie *ebpf.Instrumentable)
 		}
 	} else {
 		ta.reusableGoTracer = tracer
+		if goKprobeSpans {
+			ta.alsoKprobes(ctx, ie)
+		}
 	}
 	ta.Metrics.InstrumentProcess(ie.FileInfo.ExecutableName())
 	ta.log.Debug(".done")
 	return true
+}
+
+// goKprobeSpans (test option OTEL_EBPF_GO_KPROBE_SPANS=true): a Go process traced by the Go tracer is also
+// traced by the kernel probes, which then make its spans and counts as for any other process; the Go
+// uprobes are left to carry the trace id (pair with OTEL_EBPF_GO_PROBES_SKIP / _NO_END so they make none).
+var goKprobeSpans = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
+
+func (ta *traceAttacher) alsoKprobes(ctx context.Context, ie *ebpf.Instrumentable) {
+	if ta.reusableTracer != nil {
+		ta.monitorPIDs(ctx, ta.reusableTracer, ie)
+		return
+	}
+	generic := *ie
+	generic.Type = svc.InstrumentableGeneric
+	generic.Offsets = nil
+	generic.Tracer = nil
+	key := executableKey(generic.FileInfo)
+	goTracer, had := ta.existingTracers[key]
+	delete(ta.existingTracers, key)
+	if !ta.getTracer(ctx, &generic) {
+		ta.log.Warn("kernel probes for a Go process: no generic tracer", "pid", ie.FileInfo.Pid())
+	}
+	// the executable stays keyed to its Go tracer
+	if had {
+		ta.existingTracers[key] = goTracer
+	}
+	// a tracer runs once the instrumentation pipeline receives it; the Go process's own event carries
+	// only its Go tracer, so the new kernel-probe tracer goes in an event of its own
+	if generic.Tracer != nil {
+		generic.TracerOnly = true
+		ta.log.Info("kernel probes for a Go process", "pid", ie.FileInfo.Pid())
+		ta.OutputTracerEvents.SendCtx(ctx, Event[*ebpf.Instrumentable]{Type: EventCreated, Obj: &generic})
+	}
 }
 
 // dropUnloadedTracers keeps only the common tracers that survived ProcessTracer.Init in

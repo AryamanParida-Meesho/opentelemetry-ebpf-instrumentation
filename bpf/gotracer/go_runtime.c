@@ -718,8 +718,8 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1, struct pt_regs *, ctx) {
     return 0;
 }
 
-SEC("uprobe/runtime_newproc1_return")
-int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
+// new_goroutine is newproc1's result: AX at its RET, BX at the runqput call in runtime.newproc.func1
+static __always_inline int on_newproc1_returns(struct pt_regs *ctx, void *new_goroutine) {
     bpf_dbg_printk("=== uprobe/runtime_newproc1_return ===");
     void *creator_goroutine_addr = GOROUTINE_PTR(ctx);
     const u64 pid_tid = bpf_get_current_pid_tgid();
@@ -729,7 +729,7 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
     bpf_dbg_printk("creator_goroutine_addr=%lx", creator_goroutine_addr);
 
     // The result of newproc1 is the new goroutine
-    void *goroutine_addr = (void *)GO_PARAM1(ctx);
+    void *goroutine_addr = new_goroutine;
     go_addr_key_t g_key = {.addr = (u64)goroutine_addr, .pid = pid};
 
     // Lookup the newproc1 invocation metadata
@@ -773,6 +773,16 @@ done:
     bpf_map_delete_elem(&newproc1, &c_key);
 
     return 0;
+}
+
+SEC("uprobe/runtime_newproc1_return")
+int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
+    return on_newproc1_returns(ctx, (void *)GO_PARAM1(ctx));
+}
+
+SEC("uprobe/runtime_newproc1_return_bx")
+int GUARDED_PROG(obi_uprobe_runtime_newproc1_return_bx, struct pt_regs *, ctx) {
+    return on_newproc1_returns(ctx, (void *)GO_PARAM2(ctx));
 }
 
 static __always_inline bool valid_tp_info(const tp_info_t *tp) {
@@ -1284,6 +1294,9 @@ int GUARDED_PROG(obi_uprobe_runtime_goexit1, struct pt_regs *, ctx) {
     go_addr_key_t g_key = {};
     go_addr_key_from_id(&g_key, GOROUTINE_PTR(ctx));
     bpf_map_delete_elem(&ongoing_http_server_requests, &g_key);
+    // the request this goroutine served, if any, ends with it: goroutines it started and that outlive it
+    // (connection writers, lazily started workers) are no longer part of that request
+    bpf_map_delete_elem(&go_trace_map, &g_key);
     return 0;
 }
 

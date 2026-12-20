@@ -1564,15 +1564,45 @@ func (i *instrumenter) gatherGoOffsets(goProbes map[string][]*ebpfcommon.ProbeDe
 	}
 }
 
+// goProbesEmulatedStart (env OTEL_EBPF_GO_PROBES_EMULATED_START=true) attaches
+// each Go entry probe on the function's stack-check jump instead of its first
+// instruction, where the kernel runs it without single-stepping (test option).
+var goProbesEmulatedStart = os.Getenv("OTEL_EBPF_GO_PROBES_EMULATED_START") == "true"
+
 func applyGoProbeOffset(probe *ebpfcommon.ProbeDesc, offs goexec.FuncOffsets) bool {
 	probe.Skip = false
 	probe.StartOffset = offs.Start
+	if offs.EmulatedStart != 0 && goProbesEmulatedStart {
+		probe.StartOffset = offs.EmulatedStart
+	}
 	if probe.UsePadStart {
 		probe.StartOffset = offs.PadStart
 		probe.Skip = probe.StartOffset == 0 || offs.PadOffset == 0
 	}
 	probe.ReturnOffsets = append([]uint64(nil), offs.Returns...)
+	if probe.CallSiteReg == "BX" { // a call-site-only variant: nothing to attach without such sites
+		probe.ReturnOffsets = callSiteOffsets(offs.CallSites, "BX")
+		probe.Skip = probe.Skip || len(probe.ReturnOffsets) == 0
+	} else if probe.End != nil && len(offs.CallSites) > 0 {
+		// the function is named in OTEL_EBPF_GO_PROBES_CALLSITE_RETURNS: its RETs are replaced by its call
+		// sites; with none usable for this program, only Start stays
+		probe.ReturnOffsets = callSiteOffsets(offs.CallSites, probe.CallSiteReg)
+		if len(probe.ReturnOffsets) == 0 {
+			probe.End = nil
+			probe.Skip = probe.Skip || probe.Start == nil
+		}
+	}
 	return !probe.Skip
+}
+
+func callSiteOffsets(sites []goexec.CallSite, reg string) []uint64 {
+	var out []uint64
+	for _, s := range sites {
+		if reg == "any" || (reg == "" && s.Pristine) || (reg != "" && s.Reg == reg) {
+			out = append(out, s.Offset)
+		}
+	}
+	return out
 }
 
 func (i *instrumenter) gatherGoProbeGroupOffsets(group ebpfcommon.GoProbeGroup) []resolvedGoProbeGroup {

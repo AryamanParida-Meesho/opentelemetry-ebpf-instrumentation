@@ -174,6 +174,12 @@ type ProbeDesc struct {
 
 	// Skip is set when an optional uprobe symbol was not resolved.
 	Skip bool
+
+	// CallSiteReg, for a function named in OTEL_EBPF_GO_PROBES_CALLSITE_RETURNS, says where End reads the
+	// function's first result at a call site (goexec.CallSite.Reg): "AX" or "BX" (sites keeping it there),
+	// "any" (End reads no result register) or "" (only sites where no register changed since the call).
+	// End then runs at the matching call sites only.
+	CallSiteReg string
 }
 
 // GoProbe associates an ordered Go symbol with the eBPF program attached to it.

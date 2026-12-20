@@ -172,6 +172,7 @@ static __always_inline u64 find_parent_goroutine(go_addr_key_t *current) {
 
     u64 r_addr = current->addr;
     go_addr_key_t *parent = current;
+    u64 born = 0; // when the goroutine stepped up from was created
 
     int attempts = 0;
     do {
@@ -185,11 +186,17 @@ static __always_inline u64 find_parent_goroutine(go_addr_key_t *current) {
                 // Debug here commented out on purpose to avoid prints in loops.
                 // bpf_printk("lookup %llx -> %llx", r_addr, g_metadata->parent.addr);
                 r_addr = g_metadata->parent.addr;
+                born = g_metadata->timestamp;
                 parent = &g_metadata->parent;
             } else {
                 break;
             }
         } else {
+            // a goroutine belongs to the request its creator served when it was created. A request that
+            // started later on the creator's goroutine (Go reuses them) is another request.
+            if (born && p_inv->ts > born) {
+                return 0;
+            }
             bpf_dbg_printk("Found parent, r_addr=%lx", r_addr);
             return r_addr;
         }

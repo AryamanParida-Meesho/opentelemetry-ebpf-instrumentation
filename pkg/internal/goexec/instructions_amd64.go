@@ -134,3 +134,159 @@ func x86RegisterNumber(register x86asm.Reg) (int, bool) {
 		return 0, false
 	}
 }
+
+// FindEmulatedStartOffset returns the offset of the conditional jump that ends
+// a Go function's stack-bound check (CMP of RSP or R12 against g.stackguard0,
+// after an optional LEA into R12/R13), or 0 when the function does not start
+// that way. At that jump every register but the flags still holds its value at
+// function entry, and x86 kernels execute a uprobe on a conditional jump by
+// emulating it rather than single-stepping a copy of the instruction.
+func FindEmulatedStartOffset(baseOffset uint64, data []byte) uint64 {
+	index := 0
+	if isENDBRXX(data) {
+		index = endbrSize
+	}
+	for steps := 0; steps < 3 && index < len(data); steps++ {
+		instruction, err := x86asm.Decode(data[index:], 64)
+		if err != nil {
+			return 0
+		}
+		switch {
+		case instruction.Op == x86asm.CMP:
+		case instruction.Op == x86asm.LEA && (instruction.Args[0] == x86asm.R12 || instruction.Args[0] == x86asm.R13):
+		case isConditionalJump(instruction.Op) && steps > 0:
+			return baseOffset + uint64(index)
+		default:
+			return 0
+		}
+		index += instruction.Len
+	}
+	return 0
+}
+
+func isConditionalJump(op x86asm.Op) bool {
+	switch op {
+	case x86asm.JA, x86asm.JAE, x86asm.JB, x86asm.JBE, x86asm.JE, x86asm.JNE, x86asm.JG, x86asm.JGE,
+		x86asm.JL, x86asm.JLE, x86asm.JO, x86asm.JNO, x86asm.JP, x86asm.JNP, x86asm.JS, x86asm.JNS:
+		return true
+	}
+	return false
+}
+
+// FindCallSiteReturns returns, for every direct CALL to callee in a function (data, at file offset
+// baseOffset), the first following instruction that the kernel emulates for a uprobe (conditional jump,
+// relative JMP or CALL), so a return probe placed there costs one trap and no single-step. Between the call
+// and that instruction only memory stores, compares, tests, no-ops and register moves may run; SP, BP and
+// R14 (the goroutine) must keep their values. Reg says which register then holds the callee's first result.
+// Call sites followed by anything else (an epilogue, a register-clobbering sequence) are left out.
+func FindCallSiteReturns(baseOffset uint64, data []byte, callee uint64) []CallSite {
+	type decoded struct {
+		index int
+		inst  x86asm.Inst
+	}
+	var insts []decoded
+	if err := walkX86Instructions(data, func(index int, instruction x86asm.Inst) {
+		insts = append(insts, decoded{index: index, inst: instruction})
+	}); err != nil {
+		return nil
+	}
+	var sites []CallSite
+	for i, d := range insts {
+		if d.inst.Op != x86asm.CALL {
+			continue
+		}
+		rel, ok := d.inst.Args[0].(x86asm.Rel)
+		if !ok || int64(baseOffset)+int64(d.index+d.inst.Len)+int64(rel) != int64(callee) {
+			continue
+		}
+		holders := map[x86asm.Reg]bool{x86asm.RAX: true}
+		pristine := true
+		for j := i + 1; j < len(insts) && j <= i+8; j++ {
+			in := insts[j].inst
+			if callSiteEmulated(in) {
+				reg := ""
+				if holders[x86asm.RAX] {
+					reg = "AX"
+				} else if holders[x86asm.RBX] {
+					reg = "BX"
+				}
+				sites = append(sites, CallSite{Offset: baseOffset + uint64(insts[j].index), Reg: reg, Pristine: pristine})
+				break
+			}
+			if !callSiteTransparent(in, holders) {
+				break
+			}
+			if dst, ok := in.Args[0].(x86asm.Reg); ok && in.Op != x86asm.TEST && in.Op != x86asm.CMP && in.Op != x86asm.NOP {
+				if _, gpr := gpr64(dst); gpr {
+					pristine = false
+				}
+			}
+		}
+	}
+	return sites
+}
+
+func callSiteEmulated(in x86asm.Inst) bool {
+	if isConditionalJump(in.Op) {
+		return true
+	}
+	if in.Op == x86asm.JMP || in.Op == x86asm.CALL {
+		_, rel := in.Args[0].(x86asm.Rel)
+		return rel
+	}
+	return false
+}
+
+// callSiteTransparent reports whether in leaves SP, BP and R14 alone and only writes memory, flags or
+// general registers it can track; it updates holders, the registers holding the callee's first result.
+func callSiteTransparent(in x86asm.Inst, holders map[x86asm.Reg]bool) bool {
+	switch in.Op {
+	case x86asm.NOP, x86asm.TEST, x86asm.CMP:
+		return true
+	case x86asm.MOV, x86asm.MOVUPS, x86asm.MOVAPS, x86asm.MOVSD_XMM, x86asm.MOVSS, x86asm.MOVZX, x86asm.MOVSX,
+		x86asm.MOVSXD, x86asm.LEA, x86asm.XOR, x86asm.XORPS:
+	default:
+		return false
+	}
+	switch dst := in.Args[0].(type) {
+	case x86asm.Mem:
+		return true
+	case x86asm.Reg:
+		if dst >= x86asm.X0 && dst <= x86asm.X15 {
+			return dst != x86asm.X15 // X15 is Go's zero register
+		}
+		full, ok := gpr64(dst)
+		if !ok || full == x86asm.RSP || full == x86asm.RBP || full == x86asm.R14 {
+			return false
+		}
+		src, isReg := in.Args[1].(x86asm.Reg)
+		copied := in.Op == x86asm.MOV && isReg && dst == full && holders[src]
+		delete(holders, full)
+		if copied {
+			holders[full] = true
+		}
+		return true
+	}
+	return false
+}
+
+// gpr64 maps a general register of any width to its 64-bit name.
+func gpr64(r x86asm.Reg) (x86asm.Reg, bool) {
+	switch {
+	case r >= x86asm.RAX && r <= x86asm.R15:
+		return r, true
+	case r >= x86asm.EAX && r <= x86asm.R15L:
+		return x86asm.RAX + (r - x86asm.EAX), true
+	case r >= x86asm.AX && r <= x86asm.R15W:
+		return x86asm.RAX + (r - x86asm.AX), true
+	case r >= x86asm.AL && r <= x86asm.R15B:
+		// AL..BL, then AH..BH (no 64-bit pair), then SPB..R15B
+		switch {
+		case r <= x86asm.BL:
+			return x86asm.RAX + (r - x86asm.AL), true
+		case r >= x86asm.SPB:
+			return x86asm.RSP + (r - x86asm.SPB), true
+		}
+	}
+	return 0, false
+}

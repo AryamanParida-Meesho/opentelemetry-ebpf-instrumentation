@@ -36,6 +36,10 @@ type Instrumentable struct {
 	Tracer        *ProcessTracer
 	SamplerConfig *services.SamplerConfig
 
+	// TracerOnly marks the event that starts the kernel-probe tracer of a Go process
+	// (OTEL_EBPF_GO_KPROBE_SPANS): the process itself is announced by its Go tracer's event
+	TracerOnly bool
+
 	LogEnricherEnabled   bool
 	ExecutableGeneration uint64
 }

@@ -19,3 +19,6 @@ volatile const bool g_traces_ctx_v1_enabled = false;
 // Meesho fork: append every HTTP/2 header block that outgrows the inline
 // capture to its header event, not just a connection's first one.
 volatile const bool g_h2_whole_header_blocks = false;
+// Test option (OTEL_EBPF_GO_KPROBE_SPANS): kernel-side client requests of Go processes that carry no trace
+// id on the wire take their parent from the calling goroutine (find_parent_trace)
+volatile const bool g_go_kprobe_goroutines = false;
