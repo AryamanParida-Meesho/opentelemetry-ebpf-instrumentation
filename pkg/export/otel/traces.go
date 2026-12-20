@@ -6,6 +6,7 @@ package otel // import "go.opentelemetry.io/obi/pkg/export/otel"
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	expirable2 "github.com/hashicorp/golang-lru/v2/expirable"
@@ -75,6 +76,10 @@ type tracesOTELReceiver struct {
 	spanMetricsEnabled bool
 	attributeCache     *expirable2.LRU[svc.UID, []attribute.KeyValue]
 	input              <-chan []request.Span
+	// redactSet is the sensitive query parameter set, built once: the selector
+	// configuration does not change after start
+	redactSet     map[string]struct{}
+	redactSetOnce sync.Once
 }
 
 func (tr *tracesOTELReceiver) getConstantAttributes() (map[attr.Name]struct{}, error) {
@@ -90,8 +95,11 @@ func (tr *tracesOTELReceiver) getConstantAttributes() (map[attr.Name]struct{}, e
 }
 
 func (tr *tracesOTELReceiver) processSpans(ctx context.Context, exp tracesExporter, spans []request.Span, traceAttrs map[attr.Name]struct{}, sampler trace.Sampler) {
+	tr.redactSetOnce.Do(func() {
+		tr.redactSet = tracesgen.RedactSet(tr.selectorCfg.SensitiveQueryParamsCfg.Effective())
+	})
 	spanGroups := tracesgen.GroupSpansWithOptions(ctx, spans, traceAttrs, sampler, tr.is, tracesgen.GroupSpansOptions{
-		RedactKeys:                   tr.selectorCfg.SensitiveQueryParamsCfg.Effective(),
+		RedactSet:                    tr.redactSet,
 		RedactionReplacement:         tr.selectorCfg.SensitiveQueryParamsCfg.Replacement,
 		SanitizeDBQueryText:          tr.selectorCfg.SanitizeDBQueryText,
 		DisableHTTPRequestPhaseSpans: tr.cfg.DisableHTTPRequestPhaseSpans,

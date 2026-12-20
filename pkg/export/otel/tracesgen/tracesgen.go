@@ -149,7 +149,10 @@ func GroupSpans(ctx context.Context, spans []request.Span, traceAttrs map[attr.N
 }
 
 type GroupSpansOptions struct {
-	RedactKeys                   []string
+	RedactKeys []string
+	// RedactSet, when set, is used in place of RedactKeys: a caller that
+	// groups many batches builds it once with RedactSet
+	RedactSet                    map[string]struct{}
 	RedactionReplacement         *string
 	SanitizeDBQueryText          bool
 	DisableHTTPRequestPhaseSpans bool
@@ -157,7 +160,10 @@ type GroupSpansOptions struct {
 
 func GroupSpansWithOptions(ctx context.Context, spans []request.Span, traceAttrs map[attr.Name]struct{}, sampler trace.Sampler, is instrumentations.InstrumentationSelection, opts GroupSpansOptions) map[svc.UID][]TraceSpanAndAttributes {
 	spanGroups := map[svc.UID][]TraceSpanAndAttributes{}
-	redactSet := buildRedactSet(opts.RedactKeys)
+	redactSet := opts.RedactSet
+	if redactSet == nil {
+		redactSet = buildRedactSet(opts.RedactKeys)
+	}
 	replacement := defaultQueryParamReplacement
 	if opts.RedactionReplacement != nil {
 		replacement = url.QueryEscape(*opts.RedactionReplacement)

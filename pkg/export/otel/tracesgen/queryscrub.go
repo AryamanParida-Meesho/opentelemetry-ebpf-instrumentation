@@ -11,6 +11,9 @@ import (
 const defaultQueryParamReplacement = "REDACTED"
 
 // Returns nil when keys is empty so callers can short-circuit cheaply.
+// RedactSet returns the set of query parameter keys whose values are redacted.
+func RedactSet(keys []string) map[string]struct{} { return buildRedactSet(keys) }
+
 func buildRedactSet(keys []string) map[string]struct{} {
 	if len(keys) == 0 {
 		return nil

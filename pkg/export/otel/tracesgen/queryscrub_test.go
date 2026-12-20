@@ -96,3 +96,10 @@ func TestScrubQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactSetBuiltOnceMatchesPerBatchSet(t *testing.T) {
+	keys := []string{"token", "password"}
+	assert.Equal(t, buildRedactSet(keys), RedactSet(keys))
+	assert.Nil(t, RedactSet(nil))
+	assert.Equal(t, "token=%3Credacted%3E&a=1", scrubQuery("token=x&a=1", RedactSet(keys), "%3Credacted%3E"))
+}
