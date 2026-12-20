@@ -19,6 +19,7 @@
 
 #include <common/common.h>
 #include <common/globals.h>
+#include <maps/ongoing_http2_grpc.h>
 #include <common/go_grpc_client_conn.h>
 #include <common/grpc_h2_owned_stream.h>
 #include <common/h2_defs.h>
@@ -323,6 +324,7 @@ int GUARDED_PROG(obi_uprobe_server_handleStream, struct pt_regs *, ctx) {
     if (stream_ptr) {
         void *st_ptr = 0;
         void *tp_ptr = 0;
+        const tp_info_t *kernel_tp = NULL;
         // Read the embedded object ptr
         bpf_probe_read(&st_ptr, sizeof(st_ptr), (void *)(stream_ptr + st_offset + sizeof(void *)));
 
@@ -343,6 +345,19 @@ int GUARDED_PROG(obi_uprobe_server_handleStream, struct pt_regs *, ctx) {
                 }
                 bpf_map_delete_elem(&ongoing_grpc_server_stream_tps, &sk);
 
+                if (g_go_kprobe_goroutines) {
+                    // the kernel probes made this stream's server span when they read its HEADERS
+                    http2_conn_stream_t k_key = {.stream_id = stream_id};
+                    grpc_server_conn_info(st_ptr, &k_key.pid_conn.conn);
+                    sort_connection_info(&k_key.pid_conn.conn);
+                    k_key.pid_conn.pid = pid_from_pid_tgid(bpf_get_current_pid_tgid());
+                    const http2_grpc_request_t *k_req =
+                        bpf_map_lookup_elem(&ongoing_http2_grpc, &k_key);
+                    if (k_req && k_req->type == k_event_type_http_request) {
+                        kernel_tp = &k_req->tp;
+                    }
+                }
+
                 const grpc_authority_t *authority =
                     bpf_map_lookup_elem(&grpc_server_stream_authority, &sk);
                 if (authority) {
@@ -352,7 +367,7 @@ int GUARDED_PROG(obi_uprobe_server_handleStream, struct pt_regs *, ctx) {
             }
         }
 
-        server_trace_parent(goroutine_addr, &invocation.tp, tp_ptr);
+        server_trace_parent(goroutine_addr, &invocation.tp, tp_ptr, kernel_tp);
     }
 
     if (bpf_map_update_elem(&ongoing_grpc_server_requests, &g_key, &invocation, BPF_ANY)) {

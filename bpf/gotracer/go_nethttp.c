@@ -207,7 +207,7 @@ int GUARDED_PROG(obi_uprobe_ServeHTTP, struct pt_regs *, ctx) {
         goto done;
     }
 
-    server_trace_parent(goroutine_addr, &invocation->tp, decoded_tp);
+    server_trace_parent(goroutine_addr, &invocation->tp, decoded_tp, NULL);
     // TODO: if context propagation is supported, overwrite the header value in the map with the
     // new span context and the same thread id.
 
@@ -449,6 +449,8 @@ int GUARDED_PROG(obi_uprobe_readRequestStart, struct pt_regs *, ctx) {
         // its header trace id and its trace stay until here, and must not reach the new request
         bpf_map_delete_elem(&ongoing_http_server_requests, &g_key);
         bpf_map_delete_elem(&go_trace_map, &g_key);
+        // go_kernel_server_tp stays: on a kept-alive connection net/http reads the next request
+        // (bufio Peek) before readRequest, so the entry there already belongs to this request
     }
 
     http_server_connection_t *existing = bpf_map_lookup_elem(&ongoing_server_connections, &g_key);
@@ -1586,7 +1588,7 @@ static __always_inline int http2_server_run_handler(struct pt_regs *ctx, const b
     if (has_request) {
         inv->start_monotime_ns = bpf_ktime_get_ns();
         // the traceparent of the HEADERS frame, else what the connection carries, else a new trace
-        server_trace_parent(goroutine_addr, &inv->tp, tp);
+        server_trace_parent(goroutine_addr, &inv->tp, tp, NULL);
     } else if (tp) {
         // only the trace is known: serverHandler.ServeHTTP may still fill the rest in
         bpf_memset(inv, 0, sizeof(*inv));

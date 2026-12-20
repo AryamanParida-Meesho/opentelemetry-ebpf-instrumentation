@@ -19,6 +19,7 @@
 #include <gotracer/go_common.h>
 
 #include <maps/clone_map.h>
+#include <maps/go_kernel_server_tp.h>
 #include <maps/cp_support_connect_info.h>
 #include <maps/fd_map.h>
 #include <maps/fd_to_connection.h>
@@ -338,6 +339,22 @@ static __always_inline lw_thread_t current_user_goroutine(void) {
 
 // Only used for Go generic support, e.g Go fiber, when we handle the requests using the
 // generic protocol parsers.
+// With OTEL_EBPF_GO_KPROBE_SPANS: a Go process's HTTP/1 server span, kept for the goroutine reading the
+// request (the one net/http serves it on), whose uprobes give the request these ids.
+static __always_inline void note_go_http1_server_tp(const tp_info_t *tp) {
+    if (!g_go_kprobe_goroutines || !get_offsets_table()) {
+        return;
+    }
+    const lw_thread_t goroutine = current_user_goroutine();
+    if (goroutine == k_lw_thread_none) {
+        return;
+    }
+    go_addr_key_t g_key = {};
+    go_addr_key_from_id_and_pid(
+        &g_key, (void *)goroutine, pid_from_pid_tgid(bpf_get_current_pid_tgid()));
+    bpf_map_update_elem(&go_kernel_server_tp, &g_key, tp, BPF_ANY);
+}
+
 static __always_inline tp_info_pid_t *find_go_parent_trace(const lw_thread_t lw_thread,
                                                            const u32 pid) {
     go_addr_key_t g_key = {};

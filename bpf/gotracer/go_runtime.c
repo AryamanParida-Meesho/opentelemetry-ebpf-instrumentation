@@ -1297,6 +1297,8 @@ int GUARDED_PROG(obi_uprobe_runtime_goexit1, struct pt_regs *, ctx) {
     // the request this goroutine served, if any, ends with it: goroutines it started and that outlive it
     // (connection writers, lazily started workers) are no longer part of that request
     bpf_map_delete_elem(&go_trace_map, &g_key);
+    // a request read by this goroutine that it never served must not reach the next goroutine at this address
+    bpf_map_delete_elem(&go_kernel_server_tp, &g_key);
     return 0;
 }
 
