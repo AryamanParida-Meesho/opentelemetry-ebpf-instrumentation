@@ -81,11 +81,11 @@ func (t *headerFieldTable) evictOldest(n int) {
 			delete(t.byNameValue, p)
 		}
 	}
-	copy(t.ents, t.ents[n:])
-	for k := t.len() - n; k < t.len(); k++ {
-		t.ents[k] = HeaderField{} // so strings can be garbage collected
-	}
-	t.ents = t.ents[:t.len()-n]
+	// the oldest entries leave from the front of the slice: no copy of the
+	// rest, which a full table would pay on every insert; append moves the
+	// live entries to a new array only when the old one runs out
+	clear(t.ents[:n]) // so strings can be garbage collected
+	t.ents = t.ents[n:]
 	if t.evictCount+uint64(n) < t.evictCount {
 		panic("evictCount overflow")
 	}
