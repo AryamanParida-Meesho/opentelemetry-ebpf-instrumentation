@@ -553,13 +553,20 @@ func (md *metadataDecorator) applyCached(s *svc.Attrs, meta *ikube.CachedObjMeta
 		klog().Debug("pod metadata for is nil. Ignoring decoration", "meta", meta)
 		return
 	}
-	applyKubeIdentity(md.store, s, meta, containerName)
-	s.UID.Instance, s.Metadata = md.attrs.get(s.Metadata, meta, md.clusterName, containerName)
+	e := md.attrs.get(s.Metadata, meta, md.clusterName, containerName, func() (string, string) {
+		return md.store.ServiceNameNamespaceForMetadata(meta.Meta, containerName)
+	})
+	setKubeIdentity(s, meta, e.name, e.namespace)
+	s.UID.Instance, s.Metadata = e.instance, e.built
 }
 
 // applyKubeIdentity sets the service name, namespace and host name from the pod.
 func applyKubeIdentity(store *kube.Store, s *svc.Attrs, meta *ikube.CachedObjMeta, containerName string) {
 	name, namespace := store.ServiceNameNamespaceForMetadata(meta.Meta, containerName)
+	setKubeIdentity(s, meta, name, namespace)
+}
+
+func setKubeIdentity(s *svc.Attrs, meta *ikube.CachedObjMeta, name, namespace string) {
 	if s.AutoName() {
 		s.UID.Name = name
 	}
@@ -608,11 +615,13 @@ func kubeMetadataMap(src map[attr.Name]string, meta *ikube.CachedObjMeta, cluste
 // fewer, and the cache starts over when pod churn fills it.
 const kubeAttrsMax = 2048
 
-// kubeAttrsCache keeps, for each container, the attribute map and instance name
-// its spans get. Each map is built once from the pod record and the process
-// attributes, and shared read-only by those spans: no later pipeline stage
-// writes into a span's service metadata. A pod change brings a new pod record,
-// and a process attribute change a new or longer map, so either builds anew.
+// kubeAttrsCache keeps, for each container, the attribute map, instance name and
+// service name and namespace its spans get. Each map is built once from the pod
+// record and the process attributes, and shared read-only by those spans: no
+// later pipeline stage writes into a span's service metadata. The service name
+// of a pod record depends only on that record and the container name. A pod
+// change brings a new pod record, and a process attribute change a new or
+// longer map, so either builds anew.
 type kubeAttrsCache struct {
 	entries map[kubeAttrsKey]kubeAttrsEntry
 }
@@ -623,17 +632,21 @@ type kubeAttrsKey struct {
 }
 
 type kubeAttrsEntry struct {
-	src      map[attr.Name]string
-	srcLen   int
-	cluster  string
-	instance string
-	built    map[attr.Name]string
+	src       map[attr.Name]string
+	srcLen    int
+	cluster   string
+	instance  string
+	built     map[attr.Name]string
+	name      string
+	namespace string
 }
 
-func (c *kubeAttrsCache) get(src map[attr.Name]string, meta *ikube.CachedObjMeta, clusterName, containerName string) (string, map[attr.Name]string) {
+// get returns the container's entry, building it on a miss with serviceName
+// giving the service name and namespace.
+func (c *kubeAttrsCache) get(src map[attr.Name]string, meta *ikube.CachedObjMeta, clusterName, containerName string, serviceName func() (string, string)) kubeAttrsEntry {
 	k := kubeAttrsKey{meta: meta, container: containerName}
 	if e, ok := c.entries[k]; ok && sameMap(e.src, src) && e.srcLen == len(src) && e.cluster == clusterName {
-		return e.instance, e.built
+		return e
 	}
 	if c.entries == nil || len(c.entries) >= kubeAttrsMax {
 		c.entries = make(map[kubeAttrsKey]kubeAttrsEntry, 64)
@@ -643,8 +656,9 @@ func (c *kubeAttrsCache) get(src map[attr.Name]string, meta *ikube.CachedObjMeta
 		instance: meta.Meta.Namespace + "." + meta.Meta.Name + "." + containerName,
 		built:    kubeMetadataMap(src, meta, clusterName, containerName),
 	}
+	e.name, e.namespace = serviceName()
 	c.entries[k] = e
-	return e.instance, e.built
+	return e
 }
 
 // sameMap tells whether a and b are the same map (not just equal contents).
