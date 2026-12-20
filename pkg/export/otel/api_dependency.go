@@ -691,17 +691,25 @@ func (a *apiDepTracker) sweep(now time.Time) {
 			delete(a.waiting, id)
 			continue
 		}
-		kept := t.calls[:0]
-		for _, c := range t.calls {
+		// most waiting calls keep waiting: the list is rewritten only from the
+		// first call that leaves it
+		var kept []apiDepCall
+		left := false
+		for i, c := range t.calls {
 			rec, done := attributeWaiting(t, c, now)
 			if rec != nil {
 				records = append(records, *rec)
 			}
-			if !done {
+			switch {
+			case done && !left:
+				left, kept = true, t.calls[:i]
+			case !done && left:
 				kept = append(kept, c)
 			}
 		}
-		t.calls = keepCalls(t.calls, kept)
+		if left {
+			t.calls = keepCalls(t.calls, kept)
+		}
 		if len(t.calls) == 0 {
 			delete(a.waiting, id)
 		}

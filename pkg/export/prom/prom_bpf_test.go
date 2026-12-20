@@ -622,3 +622,35 @@ func TestBPFCollectorExposesCumulativeProbeLatencyBuckets(t *testing.T) {
 	assert.Equal(t, uint64(30), buckets[0.000005])
 	assert.Equal(t, uint64(30), buckets[0.005])
 }
+
+func TestMapsToRecount_NeverCountedFirstAndOneMapAtLeast(t *testing.T) {
+	now := time.Unix(10_000, 0)
+	maps := []*cachedMap{
+		{mapName: "recent", counted: true, countedAt: now.Add(-time.Minute), entries: 5},
+		{mapName: "new", maxEntries: 30_000},
+		{mapName: "old", counted: true, countedAt: now.Add(-10 * time.Minute), entries: 1},
+	}
+	// the never-counted map weighs its capacity, over the budget: it is counted alone
+	assert.Equal(t, []int{1}, mapsToRecount(maps, now))
+}
+
+func TestMapsToRecount_OldestFirstWithinTheBudget(t *testing.T) {
+	now := time.Unix(10_000, 0)
+	maps := []*cachedMap{
+		{mapName: "fresh", counted: true, countedAt: now.Add(-time.Minute), entries: 10},
+		{mapName: "d", counted: true, countedAt: now.Add(-6 * time.Minute), entries: 1_000},
+		{mapName: "a", counted: true, countedAt: now.Add(-10 * time.Minute), entries: 20_000},
+		{mapName: "e", counted: true, countedAt: now.Add(-7 * time.Minute), entries: 3_000},
+		{mapName: "big", counted: true, countedAt: now.Add(-6*time.Minute - time.Second), entries: 9_000},
+	}
+	// oldest first: a (20k) and e (3k) fit in 25k; big (9k) would pass it, so
+	// the scrape stops there and big and d wait for the next one; fresh keeps
+	// the count of a minute ago
+	assert.Equal(t, []int{2, 3}, mapsToRecount(maps, now))
+}
+
+func TestMapsToRecount_NothingStale(t *testing.T) {
+	now := time.Unix(10_000, 0)
+	maps := []*cachedMap{{counted: true, countedAt: now.Add(-time.Minute), entries: 100}}
+	assert.Empty(t, mapsToRecount(maps, now))
+}

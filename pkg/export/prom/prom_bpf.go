@@ -9,7 +9,9 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,7 +63,22 @@ type cachedMap struct {
 	mapName    string
 	mapID      string
 	maxEntries int
+	// entries is the map's last count, taken at countedAt
+	entries   uint64
+	countedAt time.Time
+	counted   bool
 }
+
+// Counting a map's entries reads it entry by entry, two system calls each, and
+// the maps of a busy node hold hundreds of thousands. So a scrape recounts only
+// the maps whose count is older than bpfMapCountMaxAge, oldest first, and
+// stops once it has read bpfMapCountBudget entries (it always counts at least
+// one map); the others keep their last count. Maps of other programs on the
+// node (Cilium's, named cilium_*) are not counted.
+const (
+	bpfMapCountMaxAge = 5 * time.Minute
+	bpfMapCountBudget = 25_000
+)
 
 type BPFProgram struct {
 	runTime      time.Duration
@@ -525,7 +542,12 @@ func getFuncName(info *ebpf.ProgramInfo, id ebpf.ProgramID, log *slog.Logger) st
 }
 
 func (bc *BPFCollector) getMapMetrics() []BpfMapMetrics {
-	mapMetrics := make([]BpfMapMetrics, 0, len(bc.mapCache))
+	return bc.getMapMetricsAt(time.Now())
+}
+
+func (bc *BPFCollector) getMapMetricsAt(now time.Time) []BpfMapMetrics {
+	var maps []*cachedMap
+	var ids []ebpf.MapID
 	seen := make(map[ebpf.MapID]struct{}, len(bc.mapCache))
 	completeWalk := false
 
@@ -545,26 +567,37 @@ func (bc *BPFCollector) getMapMetrics() []BpfMapMetrics {
 		if cached == nil || !cached.supported {
 			continue
 		}
+		maps = append(maps, cached)
+		ids = append(ids, id)
+	}
 
-		m, err := ebpf.NewMapFromID(id)
+	for _, i := range mapsToRecount(maps, now) {
+		m, err := ebpf.NewMapFromID(ids[i])
 		if err != nil {
-			bc.log.Debug("failed to load map for entry iteration", "ID", id, "error", err)
+			bc.log.Debug("failed to load map for entry iteration", "ID", ids[i], "error", err)
 			continue
 		}
 		count, err := countMapEntries(m)
 		if closeErr := m.Close(); closeErr != nil {
-			bc.log.Debug("failed to close map", "ID", id, "error", closeErr)
+			bc.log.Debug("failed to close map", "ID", ids[i], "error", closeErr)
 		}
 		if err != nil {
 			continue
 		}
+		maps[i].entries, maps[i].countedAt, maps[i].counted = count, now, true
+	}
 
+	mapMetrics := make([]BpfMapMetrics, 0, len(maps))
+	for _, cached := range maps {
+		if !cached.counted {
+			continue
+		}
 		mapMetrics = append(mapMetrics, BpfMapMetrics{
 			mapType:    cached.mapType,
 			mapName:    cached.mapName,
 			mapID:      cached.mapID,
 			maxEntries: cached.maxEntries,
-			entries:    count,
+			entries:    cached.entries,
 		})
 	}
 
@@ -577,6 +610,40 @@ func (bc *BPFCollector) getMapMetrics() []BpfMapMetrics {
 	}
 
 	return mapMetrics
+}
+
+// mapsToRecount picks, oldest count first, the maps a scrape at now counts:
+// maps never counted or counted more than bpfMapCountMaxAge ago, until their
+// last counts (a map never counted weighs its capacity) reach
+// bpfMapCountBudget entries. The first pick is always counted.
+func mapsToRecount(maps []*cachedMap, now time.Time) []int {
+	var stale []int
+	for i, m := range maps {
+		if !m.counted || now.Sub(m.countedAt) >= bpfMapCountMaxAge {
+			stale = append(stale, i)
+		}
+	}
+	sort.SliceStable(stale, func(a, b int) bool {
+		ma, mb := maps[stale[a]], maps[stale[b]]
+		if ma.counted != mb.counted {
+			return !ma.counted
+		}
+		return ma.countedAt.Before(mb.countedAt)
+	})
+	var picked []int
+	spent := 0
+	for _, i := range stale {
+		weight := int(maps[i].entries)
+		if !maps[i].counted {
+			weight = maps[i].maxEntries
+		}
+		if len(picked) > 0 && spent+weight > bpfMapCountBudget {
+			break
+		}
+		picked = append(picked, i)
+		spent += weight
+	}
+	return picked
 }
 
 func (bc *BPFCollector) cacheMap(id ebpf.MapID) *cachedMap {
@@ -596,7 +663,7 @@ func (bc *BPFCollector) cacheMap(id ebpf.MapID) *cachedMap {
 	}
 
 	cached := &cachedMap{
-		supported:  info.Type == ebpf.LRUHash,
+		supported:  info.Type == ebpf.LRUHash && !strings.HasPrefix(info.Name, "cilium_"),
 		mapType:    info.Type.String(),
 		mapName:    info.Name,
 		mapID:      strconv.FormatUint(uint64(id), 10),
