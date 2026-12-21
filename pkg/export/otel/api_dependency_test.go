@@ -179,7 +179,7 @@ func onConn(s *request.Span, localPort int) *request.Span {
 	return s
 }
 
-func TestAPIDep_UnreadConnectionWhoseKeysNameTwoHostsKeepsTheAddress(t *testing.T) {
+func TestAPIDep_UnreadConnectionWhoseKeysNameTwoHostsIsLeftOut(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	tr.Span(serverSpan(tid(1), "/checkout"))
 	// readable connections: /a/ goes to primary, /g/ to recommendation
@@ -192,11 +192,9 @@ func TestAPIDep_UnreadConnectionWhoseKeysNameTwoHostsKeepsTheAddress(t *testing.
 	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 3))
 	// another unread connection with /a/ only takes primary
 	tr.Span(onConn(dialed(clientSpan(tid(1), "/a", "", true), "10.1.84.220", 80, ""), 4))
-	require.Len(t, c.adds, 6)
+	require.Len(t, c.adds, 4, "after a disagreement the connection's calls are left out")
 	assert.Equal(t, "primary", c.adds[2]["server_address"], "the first key a connection shows is named")
-	assert.Equal(t, "10.1.84.220", c.adds[3]["server_address"])
-	assert.Equal(t, "10.1.84.220", c.adds[4]["server_address"], "after a disagreement the connection keeps its address")
-	assert.Equal(t, "primary", c.adds[5]["server_address"])
+	assert.Equal(t, "primary", c.adds[3]["server_address"], "another connection with one key is named")
 }
 
 func TestAPIDep_UnreadHostTakesTheHostItsAddressAndKeyCarried(t *testing.T) {
@@ -211,13 +209,11 @@ func TestAPIDep_UnreadHostTakesTheHostItsAddressAndKeyCarried(t *testing.T) {
 	tr.Span(dialed(clientSpan(tid(1), "/cart", "", true), "10.1.84.220", 80, ""))
 	// the same key to another port was never named
 	tr.Span(dialed(clientSpan(tid(1), "/product", "", true), "10.1.84.220", 8080, ""))
-	require.Len(t, c.adds, 4)
+	require.Len(t, c.adds, 2, "the calls nothing named are left out")
 	assert.Equal(t, "storefront-primary.prd", c.adds[0]["server_address"])
 	assert.Equal(t, "storefront-primary.prd", c.adds[1]["server_address"])
 	assert.Equal(t, c.adds[0]["dst_api"], c.adds[1]["dst_api"])
 	assert.NotContains(t, c.adds[1], "server_workload")
-	assert.Equal(t, "10.1.84.220", c.adds[2]["server_address"])
-	assert.Equal(t, "10.1.84.220", c.adds[3]["server_address"])
 }
 
 func TestAPIDep_UnreadHostKeepsItsOwnNameWhenTheKeyHadTwo(t *testing.T) {
@@ -271,12 +267,11 @@ func TestAPIDep_UnnamedCallIsNeitherLearntNorNamed(t *testing.T) {
 	unnamed.Type, unnamed.Method = request.EventTypeGRPCClient, ""
 	tr.Span(named)
 	tr.Span(unnamed)
-	require.Len(t, c.adds, 2)
-	assert.Equal(t, "10.1.84.220", c.adds[1]["server_address"], "an unnamed call keeps its address")
+	require.Len(t, c.adds, 1, "a call with neither host nor path is left out")
 	assert.Empty(t, tr.named, "nothing is learnt from a call without a path")
 }
 
-func TestAPIDep_UnreadHostKeepsTheAddressWhenTwoHostsShareIt(t *testing.T) {
+func TestAPIDep_UnreadHostIsLeftOutWhenTwoHostsShareIt(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	tr.Span(serverSpan(tid(1), "/checkout"))
 	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
@@ -284,9 +279,10 @@ func TestAPIDep_UnreadHostKeepsTheAddressWhenTwoHostsShareIt(t *testing.T) {
 	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, ""))
 	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, "storefront-primary.prd"))
 	tr.Span(dialed(clientSpan(tid(1), "/health", "", true), "10.1.84.220", 80, ""))
-	require.Len(t, c.adds, 5)
-	assert.Equal(t, "10.1.84.220", c.adds[2]["server_address"])
-	assert.Equal(t, "10.1.84.220", c.adds[4]["server_address"], "two hosts once seen: the address names neither")
+	require.Len(t, c.adds, 3, "two hosts once seen: the address names neither, and its unread calls are left out")
+	for _, a := range c.adds {
+		assert.NotEqual(t, "10.1.84.220", a["server_address"])
+	}
 }
 
 func TestAPIDep_NamedPeersStayBounded(t *testing.T) {
@@ -658,12 +654,15 @@ func TestAPIDep_InternalSpansLinkCallsToTheirRequest(t *testing.T) {
 
 func TestAPIDep_ServerAddrByProtocol(t *testing.T) {
 	tests := []struct {
-		name     string
-		spanType request.EventType
-		want     string
+		name      string
+		spanType  request.EventType
+		authority string
+		want      string // "" when the call is left out
 	}{
-		{name: "HTTP without a host on the wire is the address dialed", spanType: request.EventTypeHTTPClient, want: "10.1.2.3"},
-		{name: "gRPC without an authority is the address dialed", spanType: request.EventTypeGRPCClient, want: "10.1.2.3"},
+		{name: "HTTP without a host on the wire is left out", spanType: request.EventTypeHTTPClient},
+		{name: "gRPC without an authority is left out", spanType: request.EventTypeGRPCClient},
+		{name: "HTTP whose Host header is an address keeps it", spanType: request.EventTypeHTTPClient, authority: "10.1.2.3", want: "10.1.2.3"},
+		{name: "gRPC whose authority is an address keeps it", spanType: request.EventTypeGRPCClient, authority: "10.1.2.3:8080", want: "10.1.2.3"},
 		{name: "Redis keeps the resolved name", spanType: request.EventTypeRedisClient, want: "redis-cart"},
 		{name: "SQL keeps the resolved name", spanType: request.EventTypeSQLClient, want: "redis-cart"},
 		{name: "Kafka keeps the resolved name", spanType: request.EventTypeKafkaClient, want: "redis-cart"},
@@ -677,9 +676,14 @@ func TestAPIDep_ServerAddrByProtocol(t *testing.T) {
 			call := clientSpan(id, "/stock", "10.1.2.3", true)
 			call.Type = tt.spanType
 			call.HostName = "redis-cart"
+			call.RequestAuthority = tt.authority
 			tr.Span(call)
 			tr.Span(serverSpan(id, "/orders"))
 
+			if tt.want == "" {
+				assert.Empty(t, c.adds)
+				return
+			}
 			require.Len(t, c.adds, 1)
 			assert.Equal(t, tt.want, c.adds[0]["server_address"])
 		})

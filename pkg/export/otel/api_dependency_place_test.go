@@ -82,6 +82,7 @@ func TestAPIDep_IPDialedServerIsPlaced(t *testing.T) {
 	tr, c, _ := newPlacedTracker(t)
 
 	toIP := clientSpan(tid(51), "/stock", testServerIP, true)
+	toIP.RequestAuthority = testServerIP // the request named the address as its host
 	toIP.Peer = testOwnIP
 	tr.Span(toIP)
 	toName := clientSpan(tid(51), "/price", "price.prd.meesho.int", true)
@@ -101,7 +102,9 @@ func TestAPIDep_NoPlacerKeepsLabels(t *testing.T) {
 	tr, c, _ := newTestTracker()
 	entries := tr.entries.(*fakeCounter)
 
-	tr.Span(clientSpan(tid(52), "/stock", testServerIP, true))
+	call := clientSpan(tid(52), "/stock", testServerIP, true)
+	call.RequestAuthority = testServerIP // the request named the address as its host
+	tr.Span(call)
 	tr.Span(placedServerSpan(52, testCallerIP))
 
 	require.Len(t, c.adds, 1)

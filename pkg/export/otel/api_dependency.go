@@ -480,6 +480,9 @@ func (a *apiDepTracker) addEgressLocked(dst []apiDepRecord, span *request.Span, 
 		trace:          span.TraceID,
 	}
 	a.nameFromPeersLocked(span, &call)
+	if apiDepHostUnknown(span, &call) {
+		return dst
+	}
 	t := a.traceLocked(span.TraceID)
 	if e := t.entryFor(call.parentID); e != nil {
 		return append(dst, apiDepRecord{entry: *e, call: call, join: joinSpan})
@@ -590,6 +593,23 @@ func (a *apiDepTracker) unreadConnHostLocked(span *request.Span, host string) st
 		return ""
 	}
 	return host
+}
+
+// apiDepHostUnknown says whether an HTTP or gRPC call is still known only by
+// the IP address it dialed once nameFromPeersLocked has run: its host did not
+// come off the wire (every HTTP/1.1 and HTTP/2 client sends one) and its
+// process's other calls did not name it. Such a call is left out of the rows:
+// named by an address and the generic shape of its path, it would show one
+// destination twice. A call whose Host header itself is an IP address keeps
+// it, and other protocols, which carry no host, keep the address they dialed.
+func apiDepHostUnknown(span *request.Span, c *apiDepCall) bool {
+	if span.Type != request.EventTypeHTTPClient && span.Type != request.EventTypeGRPCClient {
+		return false
+	}
+	if span.RequestAuthority != "" || request.HostFromSchemeHost(span) != "" {
+		return false
+	}
+	return c.serverAddr == apiDepHost(request.HostWithoutPort(request.DialedAddr(span))) && isIPAddress(c.serverAddr)
 }
 
 // nameFromPeersLocked names a call whose host is not on the wire after the
