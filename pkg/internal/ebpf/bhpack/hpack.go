@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // A DecodingError is something the spec defines as a decoding error.
@@ -116,6 +117,32 @@ type Decoder struct {
 
 	// trialEnts is the storage countHolds reuses for its trial tables.
 	trialEnts []HeaderField
+
+	// valueWanted, when set, names the fields whose literal values the reader
+	// uses (SetValueFilter).
+	valueWanted func(name string) bool
+	// emitWantedOnly leaves the fields valueWanted rejects out of emit
+	// (EmitWantedOnly).
+	emitWantedOnly bool
+}
+
+// SetValueFilter sets which fields' literal values are decoded. The value of
+// a field whose name wanted rejects is not decoded: the table and the emitted
+// field carry a placeholder of the value's decoded length, so every size, and
+// every later index, stays what the peer's table holds. A field whose name is
+// unknown is always decoded. nil, the default, decodes every value.
+func (d *Decoder) SetValueFilter(wanted func(name string) bool) {
+	d.valueWanted = wanted
+}
+
+// EmitWantedOnly makes the decoder emit only the fields the value filter
+// wants, and the fields whose name a table lookup could not tell (named
+// badIndexName), for a reader that uses no other field: a field whose name the
+// filter rejects still updates the table and still counts against the maximum
+// string length, but is not emitted. Without a value filter every field is
+// emitted.
+func (d *Decoder) EmitWantedOnly() {
+	d.emitWantedOnly = true
 }
 
 // NewDecoder returns a new decoder with the provided maximum dynamic
@@ -495,7 +522,11 @@ func (d *Decoder) parseFieldLiteral(n uint8, it indexType) error {
 				return err
 			}
 		}
-		hf.Value, err = d.decodeString(undecodedValue)
+		if d.valueWanted == nil || hf.Name == unknownName || d.valueWanted(hf.Name) {
+			hf.Value, err = d.decodeString(undecodedValue)
+		} else {
+			hf.Value, err = d.sizedPlaceholder(undecodedValue)
+		}
 		if err != nil {
 			return err
 		}
@@ -519,7 +550,7 @@ func (d *Decoder) callEmit(hf HeaderField) error {
 			return ErrStringLength
 		}
 	}
-	if d.emitEnabled {
+	if d.emitEnabled && (!d.emitWantedOnly || d.valueWanted == nil || hf.Name == badIndexName || d.valueWanted(hf.Name)) {
 		d.emit(hf)
 	}
 	return nil
@@ -621,6 +652,26 @@ func (d *Decoder) readString(p []byte) (u undecodedString, remain []byte, err er
 	u.isHuff = isHuff
 	u.b = p[:strLen]
 	return u, p[strLen:], nil
+}
+
+// valuePlaceholder backs the placeholders of values that are not decoded.
+var valuePlaceholder = strings.Repeat("*", 4096)
+
+// sizedPlaceholder returns a placeholder as long as the decoded string, or
+// the decoded string itself past the placeholder's length. It fails as
+// decodeString does.
+func (d *Decoder) sizedPlaceholder(u undecodedString) (string, error) {
+	n := len(u.b)
+	if u.isHuff {
+		var err error
+		if n, err = huffmanDecodedLen(d.maxStrLen, u.b); err != nil {
+			return "", err
+		}
+	}
+	if n > len(valuePlaceholder) {
+		return d.decodeString(u)
+	}
+	return valuePlaceholder[:n], nil
 }
 
 type undecodedString struct {

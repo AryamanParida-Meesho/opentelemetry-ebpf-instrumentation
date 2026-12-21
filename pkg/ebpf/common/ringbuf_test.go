@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -584,4 +585,52 @@ func (pf *TestPidsFilter) Filter(inputSpans []request.Span) []request.Span {
 		s.Service = pf.services[s.Pid.HostPID]
 	}
 	return inputSpans
+}
+
+// The items extra returns join the batch after the records parsed with them,
+// as copies: the parser may reuse their slice for the next group.
+func TestSharedRingbuf_BatchesExtraItems(t *testing.T) {
+	ringBuf := replaceTestRingBuf()
+	out := msg.NewQueue[[]request.Span](msg.ChannelBufferLen(100))
+	forwarded := out.Subscribe()
+
+	var scratch []request.Span
+	validPIDs := TestPidsFilter{services: map[app.PID]svc.Attrs{}}
+	cfg := &config.EBPFTracer{BatchLength: 4, BatchTimeout: 20 * time.Millisecond}
+	go SharedRingbufWithExtraItems(
+		NewEBPFEventContext(),
+		cfg,
+		0,
+		nil,
+		func(_ context.Context, r *ringbuf.Record) (request.Span, bool, error) {
+			span, ignore, err := ReadBPFTraceAsSpan(nil, cfg, r, &validPIDs)
+			// each record also holds an extra span
+			scratch = append(scratch, request.Span{ContentLength: span.ContentLength + 1000})
+			return span, ignore, err
+		},
+		nil,
+		func() []request.Span {
+			s := scratch
+			scratch = scratch[:0]
+			return s
+		},
+		slog.With("test", "TestSharedRingbuf_BatchesExtraItems"),
+		&metricsReporter{},
+	)(t.Context(), nil, out)
+
+	get := [7]byte{'G', 'E', 'T', 0, 0, 0, 0}
+	for i := range 4 {
+		tr := HTTPRequestTrace{Type: 1, Method: get, ContentLength: int64(i)}
+		tr.Pid.HostPid = 1
+		ringBuf.events <- tr
+	}
+
+	var got []int64
+	for len(got) < 8 {
+		for _, s := range testutil.ReadChannel(t, forwarded, testTimeout) {
+			got = append(got, s.ContentLength)
+		}
+	}
+	slices.Sort(got)
+	assert.Equal(t, []int64{0, 1, 2, 3, 1000, 1001, 1002, 1003}, got)
 }

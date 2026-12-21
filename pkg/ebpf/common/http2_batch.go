@@ -52,8 +52,7 @@ func ReadHTTP2BatchIntoSpan(parseCtx *EBPFParseContext, record *ringbuf.Record, 
 		last = len(spans) // what came before a broken item is good
 	}
 	if last > 0 {
-		// the receiver keeps the slice
-		parseCtx.emitExtraSpans(append([]request.Span(nil), spans[:last]...)...)
+		parseCtx.emitBatchSpans(spans[:last])
 	}
 	if err != nil || last < 0 {
 		return request.Span{}, true, err

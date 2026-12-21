@@ -310,6 +310,10 @@ func GRPCServerAddr(span *Span) string {
 // HostWithoutPort strips the port, and the brackets of an IPv6 literal, from a
 // host as an HTTP Host header carries it.
 func HostWithoutPort(hostPort string) string {
+	// without a colon there is no port: SplitHostPort would only build an error
+	if strings.IndexByte(hostPort, ':') < 0 {
+		return strings.TrimSuffix(strings.TrimPrefix(hostPort, "["), "]")
+	}
 	if host, _, err := net.SplitHostPort(hostPort); err == nil {
 		return host
 	}

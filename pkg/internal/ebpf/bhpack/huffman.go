@@ -108,6 +108,61 @@ func huffmanDecode(buf *bytes.Buffer, maxLen int, v []byte) error {
 	return nil
 }
 
+// huffmanDecodedLen is the length of the string huffmanDecode would write for
+// v, and the error it would return, without writing the string.
+func huffmanDecodedLen(maxLen int, v []byte) (int, error) {
+	rootHuffmanNode := getRootHuffmanNode()
+	n := rootHuffmanNode
+	size := 0
+	cur, cbits, sbits := uint(0), uint8(0), uint8(0)
+	for _, b := range v {
+		cur = cur<<8 | uint(b)
+		cbits += 8
+		sbits += 8
+		for cbits >= 8 {
+			idx := byte(cur >> (cbits - 8))
+			n = n.children[idx]
+			if n == nil {
+				return 0, ErrInvalidHuffman
+			}
+			if n.children == nil {
+				if maxLen != 0 && size == maxLen {
+					return 0, ErrStringLength
+				}
+				size++
+				cbits -= n.codeLen
+				n = rootHuffmanNode
+				sbits = cbits
+			} else {
+				cbits -= 8
+			}
+		}
+	}
+	for cbits > 0 {
+		n = n.children[byte(cur<<(8-cbits))]
+		if n == nil {
+			return 0, ErrInvalidHuffman
+		}
+		if n.children != nil || n.codeLen > cbits {
+			break
+		}
+		if maxLen != 0 && size == maxLen {
+			return 0, ErrStringLength
+		}
+		size++
+		cbits -= n.codeLen
+		n = rootHuffmanNode
+		sbits = cbits
+	}
+	if sbits > 7 {
+		return 0, ErrInvalidHuffman
+	}
+	if mask := uint(1<<cbits - 1); cur&mask != mask {
+		return 0, ErrInvalidHuffman
+	}
+	return size, nil
+}
+
 // incomparable is a zero-width, non-comparable type. Adding it to a struct
 // makes that struct also non-comparable, and generally doesn't add
 // any size (as long as it's first).

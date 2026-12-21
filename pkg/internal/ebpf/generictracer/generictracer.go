@@ -855,6 +855,9 @@ func (p *Tracer) Run(
 	timeoutTicker := time.NewTicker(2 * time.Second)
 	parseContext := ebpfcommon.NewEBPFParseContext(&p.cfg.EBPF, eventsChan, p.pidsFilter)
 	defer parseContext.Close()
+	// the extra spans a record holds join the batch of the records parsed with
+	// it (see the filter below) instead of going down the pipeline on their own
+	parseContext.CollectExtraSpans()
 
 	go p.watchForMisclassifedEvents(ctx)
 	go p.lookForTimeouts(ctx, parseContext, timeoutTicker, eventsChan)
@@ -887,7 +890,7 @@ func (p *Tracer) Run(
 		)(ctx, ebpfEventContext.ExceptionInput)
 	}
 
-	ebpfcommon.SharedRingbufWithDrainContext(
+	ebpfcommon.SharedRingbufWithExtraItems(
 		ebpfEventContext,
 		cfg,
 		p.cfg.ShutdownTimeout,
@@ -896,6 +899,9 @@ func (p *Tracer) Run(
 			return p.processSharedRingbufRecord(drainCtx, parseContext, cfg, record)
 		},
 		p.pidsFilter.Filter,
+		func() []request.Span {
+			return p.pidsFilter.Filter(parseContext.ExtraSpans())
+		},
 		p.log,
 		p.metrics,
 	)(ctx, []io.Closer{p}, eventsChan)

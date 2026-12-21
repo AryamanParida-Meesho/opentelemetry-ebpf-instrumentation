@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -230,6 +231,13 @@ func byteFramer(data []uint8) *http2.Framer {
 // a given connection as grpc. default assumes plain HTTP2
 // this is why we need the h2c cache
 func getOrInitH2ConnWithTrust(activeGRPCConnections *lru.Cache[uint64, *h2Connection], connID uint64, trustedNew bool) *h2Connection {
+	v, _ := lookupH2Conn(activeGRPCConnections, connID, trustedNew)
+	return v
+}
+
+// lookupH2Conn returns the connection's state, created when it is new, and
+// whether the cache already held it.
+func lookupH2Conn(activeGRPCConnections *lru.Cache[uint64, *h2Connection], connID uint64, trustedNew bool) (*h2Connection, bool) {
 	v, ok := activeGRPCConnections.Get(connID)
 
 	dynamicTableSize := initialHeaderTableSize
@@ -239,8 +247,8 @@ func getOrInitH2ConnWithTrust(activeGRPCConnections *lru.Cache[uint64, *h2Connec
 
 	if !ok {
 		v = &h2Connection{
-			hdec:      bhpack.NewDecoder(uint32(dynamicTableSize), nil),
-			hdecRet:   bhpack.NewDecoder(uint32(dynamicTableSize), nil),
+			hdec:      newH2Decoder(uint32(dynamicTableSize)),
+			hdecRet:   newH2Decoder(uint32(dynamicTableSize)),
 			protocol:  HTTP2,
 			streams:   map[uint32]*h2StreamMeta{},
 			completed: map[uint32]struct{}{},
@@ -253,7 +261,26 @@ func getOrInitH2ConnWithTrust(activeGRPCConnections *lru.Cache[uint64, *h2Connec
 		activeGRPCConnections.Add(connID, v)
 	}
 
-	return v
+	return v, ok
+}
+
+// h2ConnAt looks up the connection of the event being read and keeps it for
+// the event's further lookups (h2Conn).
+func (parseContext *EBPFParseContext) h2ConnAt(connID uint64, trustedNew bool) (*h2Connection, bool) {
+	h2c, known := lookupH2Conn(parseContext.h2c, connID, trustedNew)
+	parseContext.h2cLast, parseContext.h2cLastID = h2c, connID
+	return h2c, known
+}
+
+// h2Conn is getOrInitH2Conn for the event being read. The connection the
+// latest lookup returned is still in the cache, as only a lookup adds to it
+// and evicts, so a lookup of the same connection returns it directly.
+func (parseContext *EBPFParseContext) h2Conn(connID uint64) *h2Connection {
+	if parseContext.h2cLast != nil && parseContext.h2cLastID == connID {
+		return parseContext.h2cLast
+	}
+	h2c, _ := parseContext.h2ConnAt(connID, true)
+	return h2c
 }
 
 func getOrInitH2Conn(activeGRPCConnections *lru.Cache[uint64, *h2Connection], connID uint64) *h2Connection {
@@ -406,49 +433,13 @@ func readMetaFrame(parseContext *EBPFParseContext, connID uint64, fr *http2.Fram
 // readMetaFrameWithTP is readMetaFrame that also returns the traceparent the app
 // put on the wire, if the request carried one, and its user-agent.
 func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (string, string, string, string, bool, bool, wireTraceContext, string) {
-	h2c := getOrInitH2Conn(parseContext.h2c, connID)
-
-	ok := false
-	isResponse := false
-	method := ""
-	path := ""
-	contentType := ""
-	authority := ""
-	userAgent := ""
-	var tp wireTraceContext
-
+	h2c := parseContext.h2Conn(connID)
 	if h2c == nil {
-		return method, path, contentType, authority, ok, isResponse, tp, userAgent
+		return "", "", "", "", false, false, wireTraceContext{}, ""
 	}
 
-	h2c.hdec.SetEmitFunc(func(hf bhpack.HeaderField) {
-		if c, found := wireTraceContextField(hf, "traceparent"); found {
-			tp = c
-			return
-		}
-		switch hf.Name {
-		case ":method":
-			method = hf.Value
-			ok = true
-		case ":path":
-			path = hf.Value
-			ok = true
-		case ":authority":
-			authority = hf.Value
-			ok = true
-		case ":status":
-			// only responses carry :status — this HEADERS was misread as a request start
-			isResponse = true
-		case "content-type":
-			contentType = hf.Value
-			if isGRPCContentType(contentType) {
-				protocolIsGRPC(parseContext.h2c, connID)
-			}
-			ok = true
-		case "user-agent":
-			userAgent = hf.Value
-		}
-	})
+	f := parseContext.h2RequestFields(h2c)
+	h2c.hdec.SetEmitFunc(f.emit)
 	// Lose reference to MetaHeadersFrame:
 	defer h2c.hdec.SetEmitFunc(func(_ bhpack.HeaderField) {})
 	defer h2c.hdec.Close()
@@ -458,7 +449,7 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 	// HPACK state is per direction. Decoding a response block with the request decoder
 	// desyncs its dynamic table against the peer's, so every later index resolves wrong.
 	if hpackOpensResponse(frag) {
-		return method, path, contentType, authority, ok, true, tp, userAgent
+		return f.method, f.path, f.contentType, f.authority, f.ok, true, f.tp, f.userAgent
 	}
 
 	// a cut block before this one left the entries it inserted unseen: count
@@ -472,7 +463,7 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 
 	for {
 		if _, err := h2c.hdec.Write(frag); err != nil {
-			return method, path, contentType, authority, ok, isResponse, tp, userAgent
+			return f.method, f.path, f.contentType, f.authority, f.ok, f.isResponse, f.tp, f.userAgent
 		}
 		if hf.HeadersEnded() {
 			break
@@ -488,7 +479,119 @@ func readMetaFrameWithTP(parseContext *EBPFParseContext, connID uint64, fr *http
 		frag = cf.HeaderBlockFragment()
 	}
 
-	return method, path, contentType, authority, ok, isResponse, tp, userAgent
+	return f.method, f.path, f.contentType, f.authority, f.ok, f.isResponse, f.tp, f.userAgent
+}
+
+// h2FieldScratch holds what the request and response header decoders fill in.
+// A parse context's one parse loop decodes one header block at a time, so its
+// scratch serves every block, and the decoders' emit functions are bound once
+// instead of a closure per block. The fields carry the connection the block
+// belongs to, so a gRPC header marks it without looking it up again.
+type h2FieldScratch struct {
+	req  h2RequestFields
+	resp h2ResponseFields
+}
+
+// h2RequestFields is what a request header block names.
+type h2RequestFields struct {
+	h2c                                             *h2Connection
+	method, path, contentType, authority, userAgent string
+	ok, isResponse                                  bool
+	tp                                              wireTraceContext
+	emit                                            func(bhpack.HeaderField)
+}
+
+// h2RequestFields returns the context's request fields, emptied, for a block
+// of the connection.
+func (ctx *EBPFParseContext) h2RequestFields(h2c *h2Connection) *h2RequestFields {
+	f := &ctx.h2fields.req
+	emit := f.emit
+	if emit == nil {
+		emit = f.onField
+	}
+	*f = h2RequestFields{h2c: h2c, emit: emit}
+	return f
+}
+
+func (f *h2RequestFields) onField(hf bhpack.HeaderField) {
+	if c, found := wireTraceContextField(hf, "traceparent"); found {
+		f.tp = c
+		return
+	}
+	switch hf.Name {
+	case ":method":
+		f.method = hf.Value
+		f.ok = true
+	case ":path":
+		f.path = hf.Value
+		f.ok = true
+	case ":authority":
+		f.authority = hf.Value
+		f.ok = true
+	case ":status":
+		// only responses carry :status — this HEADERS was misread as a request start
+		f.isResponse = true
+	case "content-type":
+		f.contentType = hf.Value
+		if isGRPCContentType(f.contentType) {
+			f.h2c.protocol = GRPC
+		}
+		f.ok = true
+	case "user-agent":
+		f.userAgent = hf.Value
+	}
+}
+
+// h2ResponseFields is what a response header block names.
+type h2ResponseFields struct {
+	h2c      *h2Connection
+	status   int
+	grpc, ok bool
+	alias    trace.TraceID
+	emit     func(bhpack.HeaderField)
+}
+
+// h2ResponseFields returns the context's response fields, emptied, for a block
+// of the connection.
+func (ctx *EBPFParseContext) h2ResponseFields(h2c *h2Connection) *h2ResponseFields {
+	f := &ctx.h2fields.resp
+	emit := f.emit
+	if emit == nil {
+		emit = f.onField
+	}
+	*f = h2ResponseFields{h2c: h2c, emit: emit}
+	return f
+}
+
+func (f *h2ResponseFields) onField(hf bhpack.HeaderField) {
+	if c, found := wireTraceContextField(hf, "traceresponse"); found {
+		f.alias = c.traceID
+		return
+	}
+	// grpc requests may have :status and grpc-status. :status will be HTTP code.
+	// we prefer the grpc one if it exists, it's always later since : tagged headers
+	// end up first in the headers list.
+	switch hf.Name {
+	case ":status":
+		if !f.grpc { // only set the HTTP status if we didn't find grpc status
+			f.status, _ = strconv.Atoi(hf.Value)
+		}
+		f.ok = true
+	case "grpc-status":
+		f.status, _ = strconv.Atoi(hf.Value)
+		f.h2c.protocol = GRPC
+		f.grpc = true
+		f.ok = true
+	case "grpc-message":
+		if hf.Value != "" {
+			if !f.grpc { // unset or we have the HTTP status
+				f.status = 2
+			}
+		}
+		f.h2c.protocol = GRPC
+		f.grpc = true
+		f.ok = true
+	}
 }
 
 func http2grpcStatus(status int) int {
@@ -515,47 +618,13 @@ func readRetMeta(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer
 }
 
 func readRetMetaFrameWithAlias(parseContext *EBPFParseContext, connID uint64, fr *http2.Framer, hf *http2.HeadersFrame) (int, bool, bool, trace.TraceID) {
-	h2c := getOrInitH2Conn(parseContext.h2c, connID)
-
-	ok := false
-	status := 0
-	grpc := false
-	var alias trace.TraceID
-
+	h2c := parseContext.h2Conn(connID)
 	if h2c == nil {
-		return status, grpc, ok, alias
+		return 0, false, false, trace.TraceID{}
 	}
 
-	h2c.hdecRet.SetEmitFunc(func(hf bhpack.HeaderField) {
-		if c, found := wireTraceContextField(hf, "traceresponse"); found {
-			alias = c.traceID
-			return
-		}
-		// grpc requests may have :status and grpc-status. :status will be HTTP code.
-		// we prefer the grpc one if it exists, it's always later since : tagged headers
-		// end up first in the headers list.
-		switch hf.Name {
-		case ":status":
-			if !grpc { // only set the HTTP status if we didn't find grpc status
-				status, _ = strconv.Atoi(hf.Value)
-			}
-			ok = true
-		case "grpc-status":
-			status, _ = strconv.Atoi(hf.Value)
-			protocolIsGRPC(parseContext.h2c, connID)
-			grpc = true
-			ok = true
-		case "grpc-message":
-			if hf.Value != "" {
-				if !grpc { // unset or we have the HTTP status
-					status = 2
-				}
-			}
-			protocolIsGRPC(parseContext.h2c, connID)
-			grpc = true
-			ok = true
-		}
-	})
+	f := parseContext.h2ResponseFields(h2c)
+	h2c.hdecRet.SetEmitFunc(f.emit)
 	// Lose reference to MetaHeadersFrame:
 	defer h2c.hdecRet.SetEmitFunc(func(_ bhpack.HeaderField) {})
 	defer h2c.hdecRet.Close()
@@ -563,7 +632,7 @@ func readRetMetaFrameWithAlias(parseContext *EBPFParseContext, connID uint64, fr
 	frag := hf.HeaderBlockFragment()
 	for {
 		if _, err := h2c.hdecRet.Write(frag); err != nil {
-			return status, grpc, ok, alias
+			return f.status, f.grpc, f.ok, f.alias
 		}
 
 		if hf.HeadersEnded() {
@@ -571,28 +640,32 @@ func readRetMetaFrameWithAlias(parseContext *EBPFParseContext, connID uint64, fr
 		}
 		frame, err := fr.ReadFrame()
 		if err != nil {
-			return status, grpc, ok, alias
+			return f.status, f.grpc, f.ok, f.alias
 		}
 		continuation, isCont := frame.(*http2.ContinuationFrame)
 		if !isCont {
-			return status, grpc, ok, alias
+			return f.status, f.grpc, f.ok, f.alias
 		}
 		frag = continuation.HeaderBlockFragment()
 		if continuation.HeadersEnded() {
 			if _, err := h2c.hdecRet.Write(frag); err != nil {
-				return status, grpc, ok, alias
+				return f.status, f.grpc, f.ok, f.alias
 			}
 			break
 		}
 	}
 
-	return status, grpc, ok, alias
+	return f.status, f.grpc, f.ok, f.alias
 }
 
 // splitAuthority parses host and, when present, port out of an :authority
 // pseudo-header, mirroring how the HTTP/1.x Host: header is handled. Unlike
 // Host:, gRPC clients (e.g. grpc-go) typically set :authority to host:port.
 func splitAuthority(authority string) (host string, port int) {
+	// without a colon there is no port: SplitHostPort would only build an error
+	if strings.IndexByte(authority, ':') < 0 {
+		return authority, 0
+	}
 	h, p, err := net.SplitHostPort(authority)
 	if err != nil {
 		return authority, 0
@@ -1053,9 +1126,34 @@ func decodeOutOfOrder[T any](h2c *h2Connection, decode func() T) T {
 }
 
 func scratchH2Decoder() *bhpack.Decoder {
-	d := bhpack.NewDecoder(initialHeaderTableSize, nil)
+	d := newH2Decoder(initialHeaderTableSize)
 	d.MarkUnreliable()
 	return d
+}
+
+// newH2Decoder returns a decoder for one direction of a connection that
+// decodes the values of the fields the request and response readers use
+// (h2ValueWanted), keeps the others' lengths only, and hands the readers only
+// the fields they use.
+func newH2Decoder(dynamicTableSize uint32) *bhpack.Decoder {
+	d := bhpack.NewDecoder(dynamicTableSize, nil)
+	d.SetValueFilter(h2ValueWanted)
+	d.EmitWantedOnly()
+	return d
+}
+
+// h2ValueWanted names the fields whose values the header block readers use:
+// the pseudo-headers, the ones h2RequestFields and h2ResponseFields read, and
+// the trace context headers.
+func h2ValueWanted(name string) bool {
+	if strings.HasPrefix(name, ":") {
+		return true
+	}
+	switch name {
+	case "content-type", "user-agent", "traceparent", "traceresponse", "grpc-status", "grpc-message":
+		return true
+	}
+	return false
 }
 
 // hpackGapSince reports whether gen is a poisoning generation newer than the last
@@ -1076,15 +1174,31 @@ func hpackGapSince(last *uint8, gen uint8, flagged bool) bool {
 }
 
 func getOrInitH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
-	stream := h2c.streams[streamID]
-	if stream == nil {
-		if !h2c.roomForStream() {
-			h2c.dropOldStreams()
-		}
-		stream = &h2StreamMeta{}
-		h2c.streams[streamID] = stream
+	if stream := h2c.streams[streamID]; stream != nil {
+		return stream
 	}
+	return newH2Stream(h2c, streamID)
+}
+
+// newH2Stream keeps a record for a stream the connection does not hold yet.
+func newH2Stream(h2c *h2Connection, streamID uint32) *h2StreamMeta {
+	if !h2c.roomForStream() {
+		h2c.dropOldStreams()
+	}
+	stream := h2StreamPool.Get().(*h2StreamMeta)
+	h2c.streams[streamID] = stream
 	return stream
+}
+
+// h2StreamPool holds emptied stream records: a finished request hands its
+// record back once its span is built, for the next stream.
+var h2StreamPool = sync.Pool{New: func() any { return new(h2StreamMeta) }}
+
+// releaseH2Stream empties a stream record no connection holds any more and
+// keeps it for the next stream.
+func releaseH2Stream(stream *h2StreamMeta) {
+	*stream = h2StreamMeta{}
+	h2StreamPool.Put(stream)
 }
 
 // roomForStream reports whether the connection may keep one more stream, and
@@ -1239,8 +1353,7 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 		return nil
 	}
 	newConn := event.HpackFlags&h2HpackNewConnection != 0
-	known := parseContext.h2c.Contains(connID)
-	h2c := getOrInitH2ConnWithTrust(parseContext.h2c, connID, newConn)
+	h2c, known := parseContext.h2ConnAt(connID, newConn)
 	if h2c == nil {
 		return nil
 	}
@@ -1262,15 +1375,19 @@ func readHTTP2HeaderEvent(parseContext *EBPFParseContext, event *BPFHTTP2Info, b
 		slog.Debug("h2 hpack reset", "reason", "truncated block", "flags", event.Flags, "conn", connID,
 			"len", event.Len, "captured", len(capture))
 	}
-	var stream *h2StreamMeta
-	if _, done := h2c.completed[event.StreamId]; done {
-		// a late header block of a finished stream: decode it to keep the tables
-		// in sync, but keep nothing for a stream that will not complete again
-		stream = &h2StreamMeta{}
-	} else if stream = h2c.streams[event.StreamId]; stream == nil {
-		parseContext.h2sweep.tick(parseContext.h2c)
-		stream = getOrInitH2Stream(h2c, event.StreamId)
-		h2c.stamp(stream, parseContext.h2sweep.gen)
+	// a stream is kept until it completes, so a kept stream is never a
+	// completed one: the completed set is consulted only for the others
+	stream := h2c.streams[event.StreamId]
+	if stream == nil {
+		if _, done := h2c.completed[event.StreamId]; done {
+			// a late header block of a finished stream: decode it to keep the tables
+			// in sync, but keep nothing for a stream that will not complete again
+			stream = &h2StreamMeta{}
+		} else {
+			parseContext.h2sweep.tick(parseContext.h2c)
+			stream = newH2Stream(h2c, event.StreamId)
+			h2c.stamp(stream, parseContext.h2sweep.gen)
+		}
 	}
 
 	flags := event.Flags
@@ -1389,7 +1506,7 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	}
 
 	connID := event.NewConnId
-	h2c := getOrInitH2ConnWithTrust(parseContext.h2c, connID, event.StreamId == 0)
+	h2c, _ := parseContext.h2ConnAt(connID, event.StreamId == 0)
 	if h2c == nil {
 		return request.Span{}, true, nil
 	}
@@ -1401,8 +1518,11 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 		})
 	}
 	stream := h2c.streams[event.StreamId]
-	if _, completed := h2c.completed[event.StreamId]; completed {
-		return request.Span{}, true, nil
+	if stream == nil {
+		// a kept stream has not completed: only the others can have
+		if _, completed := h2c.completed[event.StreamId]; completed {
+			return request.Span{}, true, nil
+		}
 	}
 	if len(h2c.completed) >= maxCompletedH2Streams {
 		clear(h2c.completed)
@@ -1448,6 +1568,8 @@ func http2FromBuffers(parseContext *EBPFParseContext, event *BPFHTTP2Info) (requ
 	}
 
 	cached := stream.request
+	// the stream left the connection above and the span needs no more of it
+	releaseH2Stream(stream)
 	protocol := HTTP2
 	status := response.status
 	// A readable request decides for itself: one HTTP/2 connection can carry
@@ -1749,11 +1871,11 @@ func h2CaptureOpening(dec *bhpack.Decoder, capture []byte) h2Opening {
 
 // answered reports whether the stream's response was seen or the stream is done.
 func (h2c *h2Connection) answered(streamID uint32) bool {
-	if _, done := h2c.completed[streamID]; done {
-		return true
+	if stream := h2c.streams[streamID]; stream != nil {
+		return stream.responseSeen
 	}
-	stream := h2c.streams[streamID]
-	return stream != nil && stream.responseSeen
+	_, done := h2c.completed[streamID]
+	return done
 }
 
 // h2RequestCaptureIsResponse reports whether a block the kernel labelled a

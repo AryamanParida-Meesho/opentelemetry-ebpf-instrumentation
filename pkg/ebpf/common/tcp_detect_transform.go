@@ -88,7 +88,7 @@ func emitTCPExtraSpans(parseCtx *EBPFParseContext, event *TCPRequestInfo, spans 
 		spans[i].ParentConditional = parentConditional
 	}
 
-	parseCtx.emitExtraSpans(spans...)
+	parseCtx.emitBatchSpans(spans)
 }
 
 // dispatchKernelAssignedProtocol handles events where the kernel has already classified the protocol.
@@ -478,8 +478,7 @@ func matchRedis(parseCtx *EBPFParseContext, event *TCPRequestInfo, requestBuffer
 		replies = parseRedisReplies(responseBuffer.UnsafeView(), len(cmds))
 	}
 
-	spans := make([]request.Span, 0, len(cmds))
-	for i := range cmds {
+	commandSpan := func(i int) request.Span {
 		cmd := &cmds[i]
 
 		status := 0
@@ -495,15 +494,22 @@ func matchRedis(parseCtx *EBPFParseContext, event *TCPRequestInfo, requestBuffer
 
 		span := TCPToRedisToSpan(event, cmd.op, cmd.text, status, db, redisErr)
 		span.DBQueryTextSanitized = cmd.sanitizedText
-		spans = append(spans, span)
+		return span
 	}
 
-	if len(spans) > 1 {
-		detachExtraSpans(spans[1:])
-		emitTCPExtraSpans(parseCtx, event, spans[1:]...)
+	// the first command is the event's span; a pipeline's other commands are
+	// emitted on their own, in a list only they need
+	first := commandSpan(0)
+	if len(cmds) > 1 {
+		extra := make([]request.Span, 0, len(cmds)-1)
+		for i := 1; i < len(cmds); i++ {
+			extra = append(extra, commandSpan(i))
+		}
+		detachExtraSpans(extra)
+		emitTCPExtraSpans(parseCtx, event, extra...)
 	}
 
-	return spans[0], false, true, nil
+	return first, false, true, nil
 }
 
 func matchMemcached(parseCtx *EBPFParseContext, event *TCPRequestInfo, requestBuffer, responseBuffer *largebuf.LargeBuffer) (request.Span, bool, bool, error) {

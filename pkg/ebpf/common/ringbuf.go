@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/config"
 	"go.opentelemetry.io/obi/pkg/ebpf/ringbuf"
 	"go.opentelemetry.io/obi/pkg/export/imetrics"
+	"go.opentelemetry.io/obi/pkg/internal/helpers/coarseclock"
 	"go.opentelemetry.io/obi/pkg/internal/shutdown"
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
 )
@@ -84,6 +85,12 @@ type ringBufForwarder[T any] struct {
 	// the discovery policies and decorates the rest while their process is still known
 	filter BatchFilterFunc[T]
 
+	// extra is optional (nil = none). After each group of records is parsed, it
+	// returns the items the parse function found beside the ones it returned,
+	// already filtered, which join the batch after the group's items. The
+	// returned slice is copied before the next record is parsed.
+	extra func() []T
+
 	// metrics is optional (nil = no-op)
 	metrics imetrics.Reporter
 	// lastReadAtUnixNano is updated by the read loop and observed by the periodic flusher.
@@ -111,7 +118,7 @@ func SharedRingbuf[T any](
 	logger *slog.Logger,
 	metrics imetrics.Reporter,
 ) func(context.Context, []io.Closer, *msg.Queue[[]T]) {
-	return sharedRingbuf(eventContext, cfg, maxShutdownDrain, ringbuffer, ignoreContext(parse), filter, logger, metrics)
+	return sharedRingbuf(eventContext, cfg, maxShutdownDrain, ringbuffer, ignoreContext(parse), filter, nil, logger, metrics)
 }
 
 func SharedRingbufWithDrainContext[T any](
@@ -124,7 +131,24 @@ func SharedRingbufWithDrainContext[T any](
 	logger *slog.Logger,
 	metrics imetrics.Reporter,
 ) func(context.Context, []io.Closer, *msg.Queue[[]T]) {
-	return sharedRingbuf(eventContext, cfg, shutdownDrainTimeout(shutdownTimeout), ringbuffer, parse, filter, logger, metrics)
+	return sharedRingbuf(eventContext, cfg, shutdownDrainTimeout(shutdownTimeout), ringbuffer, parse, filter, nil, logger, metrics)
+}
+
+// SharedRingbufWithExtraItems is SharedRingbufWithDrainContext whose batches
+// also take, after each group of parsed records, the items extra returns (see
+// ringBufForwarder.extra).
+func SharedRingbufWithExtraItems[T any](
+	eventContext *EBPFEventContext,
+	cfg *config.EBPFTracer,
+	shutdownTimeout time.Duration,
+	ringbuffer *ebpf.Map,
+	parse ContextRecordParserFunc[T],
+	filter BatchFilterFunc[T], // nil = no filter
+	extra func() []T,
+	logger *slog.Logger,
+	metrics imetrics.Reporter,
+) func(context.Context, []io.Closer, *msg.Queue[[]T]) {
+	return sharedRingbuf(eventContext, cfg, shutdownDrainTimeout(shutdownTimeout), ringbuffer, parse, filter, extra, logger, metrics)
 }
 
 func sharedRingbuf[T any](
@@ -134,6 +158,7 @@ func sharedRingbuf[T any](
 	ringbuffer *ebpf.Map,
 	parse ContextRecordParserFunc[T],
 	filter BatchFilterFunc[T],
+	extra func() []T,
 	logger *slog.Logger,
 	metrics imetrics.Reporter,
 ) func(context.Context, []io.Closer, *msg.Queue[[]T]) {
@@ -153,7 +178,7 @@ func sharedRingbuf[T any](
 		cfg: cfg, drainTimeout: drainTimeout,
 		logger: logger, ringbuffer: ringbuffer,
 		closers: nil, parse: parse,
-		filter: filter, metrics: metrics,
+		filter: filter, extra: extra, metrics: metrics,
 	}
 	eventContext.SharedRingBuffer = &rbf
 	return rbf.sharedReadAndForward
@@ -353,9 +378,9 @@ func (rbf *ringBufForwarder[T]) readerLoop(
 
 	for {
 		var i int
+		// a free slot is the common case: take it without also watching the
+		// context, which is watched below whenever the reader has to wait
 		select {
-		case <-ctx.Done():
-			return
 		case i = <-freeIdx:
 		default:
 			rbf.logger.Debug("reader stalled: record pool exhausted",
@@ -365,6 +390,9 @@ func (rbf *ringBufForwarder[T]) readerLoop(
 				return
 			case i = <-freeIdx:
 			}
+		}
+		if ctx.Err() != nil {
+			return
 		}
 
 		if !rbf.fillAndDispatch(ctx, i, eventsReader, records, freeIdx, workIdx) {
@@ -396,8 +424,16 @@ func (rbf *ringBufForwarder[T]) fillAndDispatch(
 		}
 	}
 
-	rbf.storeLastReadAt(time.Now())
+	// the stall check compares this with a wait of seconds
+	rbf.storeLastReadAt(coarseclock.Now())
 
+	// room in the work queue is the common case: hand the record over without
+	// also watching the context, which is watched when the parser is behind
+	select {
+	case workIdx <- i:
+		return true
+	default:
+	}
 	select {
 	case workIdx <- i:
 		return true
@@ -467,24 +503,36 @@ func (rbf *ringBufForwarder[T]) parserLoop(
 		if rbf.filter != nil {
 			kept = rbf.filter(parsed)
 		}
-		if len(kept) == 0 {
+		var extra []T
+		if rbf.extra != nil {
+			extra = rbf.extra()
+		}
+		if len(kept) == 0 && len(extra) == 0 {
 			continue
 		}
 
 		// Lock once to enqueue the whole batch.
 		rbf.access.Lock()
-		for _, item := range kept {
-			rbf.items[rbf.itemsLen] = item
-			rbf.itemsLen++
-			if rbf.itemsLen == rbf.cfg.BatchLength {
-				rbf.logger.Debug("submitting batch (full)", "len", rbf.itemsLen)
-				rbf.flushEvents(ctx, out)
-				if rbf.ticker != nil {
-					rbf.ticker.Reset(rbf.cfg.BatchTimeout)
-				}
+		rbf.enqueueLocked(ctx, out, kept)
+		rbf.enqueueLocked(ctx, out, extra)
+		rbf.access.Unlock()
+		// the extra items are copied: their slice is the parser's to reuse
+		clear(extra)
+	}
+}
+
+// enqueueLocked copies items into the batch, flushing it each time it fills.
+func (rbf *ringBufForwarder[T]) enqueueLocked(ctx context.Context, out *msg.Queue[[]T], items []T) {
+	for _, item := range items {
+		rbf.items[rbf.itemsLen] = item
+		rbf.itemsLen++
+		if rbf.itemsLen == rbf.cfg.BatchLength {
+			rbf.logger.Debug("submitting batch (full)", "len", rbf.itemsLen)
+			rbf.flushEvents(ctx, out)
+			if rbf.ticker != nil {
+				rbf.ticker.Reset(rbf.cfg.BatchTimeout)
 			}
 		}
-		rbf.access.Unlock()
 	}
 }
 

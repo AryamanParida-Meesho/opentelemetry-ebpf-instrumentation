@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
 	"strings"
 	"sync"
@@ -342,10 +341,17 @@ type pendingGoHTTPClientKey struct {
 }
 
 type EBPFParseContext struct {
-	protocolDebug               bool
-	h2c                         *lru.Cache[uint64, *h2Connection]
-	h2frames                    h2CaptureFrames
-	h2batch                     h2BatchScratch
+	protocolDebug bool
+	h2c           *lru.Cache[uint64, *h2Connection]
+	h2frames      h2CaptureFrames
+	h2batch       h2BatchScratch
+	h2fields      h2FieldScratch
+	// h2cLast is the connection the latest h2c lookup returned (h2Conn)
+	h2cLast   *h2Connection
+	h2cLastID uint64
+	// extras are the extra spans waiting for ExtraSpans when collectExtras is set
+	extras                      []request.Span
+	collectExtras               bool
 	redisDBCache                *simplelru.LRU[BpfConnectionInfoT, int]
 	couchbaseBucketCache        *simplelru.LRU[BpfConnectionInfoT, CouchbaseBucketInfo]
 	largeBuffers                *expirable.LRU[largeBufferKey, *largebuf.LargeBuffer]
@@ -607,6 +613,38 @@ func detachExtraSpans(spans []request.Span) {
 			spans[i].TraceID = idgen.RandomTraceID()
 		}
 	}
+}
+
+// CollectExtraSpans makes the extra spans the parsing goroutine finds wait in
+// the context for ExtraSpans, which the tracer calls for every group of
+// records it parsed, so they join that group's batch instead of being sent on
+// their own.
+func (ctx *EBPFParseContext) CollectExtraSpans() {
+	ctx.collectExtras = true
+}
+
+// ExtraSpans returns the extra spans waiting since the last call and forgets
+// them. The slice is the context's own: it is valid until the next record is
+// parsed.
+func (ctx *EBPFParseContext) ExtraSpans() []request.Span {
+	spans := ctx.extras
+	ctx.extras = ctx.extras[:0]
+	return spans
+}
+
+// emitBatchSpans is emitExtraSpans for the goroutine that parses events: when
+// the tracer collects extra spans, they wait for its next batch. spans may be
+// scratch the caller reuses: they are copied either way.
+func (ctx *EBPFParseContext) emitBatchSpans(spans []request.Span) {
+	if ctx == nil || ctx.emitSpans == nil || len(spans) == 0 {
+		return
+	}
+	ctx.finalizeSpans(spans)
+	if ctx.collectExtras {
+		ctx.extras = append(ctx.extras, spans...)
+		return
+	}
+	ctx.emitSpans(append([]request.Span(nil), spans...))
 }
 
 func (ctx *EBPFParseContext) emitExtraSpans(spans ...request.Span) {
@@ -974,23 +1012,7 @@ func cstr(chars []uint8) string {
 }
 
 func (connInfo *BPFConnInfo) reqHostInfo() (source, target string) {
-	src := make(net.IP, net.IPv6len)
-	dst := make(net.IP, net.IPv6len)
-	copy(src, connInfo.S_addr[:])
-	copy(dst, connInfo.D_addr[:])
-
-	srcStr := src.String()
-	dstStr := dst.String()
-
-	if src.IsUnspecified() {
-		srcStr = ""
-	}
-
-	if dst.IsUnspecified() {
-		dstStr = ""
-	}
-
-	return srcStr, dstStr
+	return ipText(&connInfo.S_addr), ipText(&connInfo.D_addr)
 }
 
 func isClientEvent(et uint8) bool {

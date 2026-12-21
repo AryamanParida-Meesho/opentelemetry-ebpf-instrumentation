@@ -322,7 +322,12 @@ func (pf *PIDsFilter) Filter(inputSpans []request.Span) []request.Span {
 		// Must use the unsafe version to avoid massive memory pressure here.
 		inputSpans[i].Service = fileInfo.UnsafeServiceAttrs()
 		pf.normalizeTraceContext(&inputSpans[i])
-		outputSpans = append(outputSpans, inputSpans[i])
+		// a span ahead of every filtered one is already in place
+		if len(outputSpans) == i {
+			outputSpans = outputSpans[:i+1]
+		} else {
+			outputSpans = append(outputSpans, inputSpans[i])
+		}
 	}
 
 	if len(outputSpans) != len(inputSpans) {
