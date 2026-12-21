@@ -242,6 +242,34 @@ static __always_inline void grpc_client_store_authority(const go_addr_key_t *g_k
     }
 }
 
+// Follows the leading net.Conn field of each wrapper around a gRPC server connection (gRPC's
+// syscallConn, TLS, cmux.MuxConn and similar) and reads socket fields only from a verified TCPConn.
+static __always_inline bool grpc_server_conn_info_walk(void *iface, connection_info_t *conn) {
+    enum { k_max_conn_depth = 6 };
+    off_table_t *ot = get_offsets_table();
+    const u64 tcp_type = go_offset_of(ot, (go_offset){.v = _tcp_conn_type_addr});
+    if (!tcp_type) {
+        return false;
+    }
+
+    for (u8 depth = 0; depth < k_max_conn_depth; depth++) {
+        void *itab = NULL;
+        void *ptr = NULL;
+        if (bpf_probe_read_user(&itab, sizeof(itab), iface) != 0 || !itab) {
+            return false;
+        }
+        if (bpf_probe_read_user(&ptr, sizeof(ptr), iface + k_go_iface_data_offset) != 0 || !ptr) {
+            return false;
+        }
+        if (go_interface_type_matches(itab, tcp_type)) {
+            get_conn_info(ptr, conn);
+            return true;
+        }
+        iface = ptr;
+    }
+    return false;
+}
+
 static __always_inline void grpc_server_conn_info(void *tr, connection_info_t *conn) {
     if (!tr || !conn) {
         return;
@@ -251,6 +279,9 @@ static __always_inline void grpc_server_conn_info(void *tr, connection_info_t *c
     void *conn_type = NULL;
     void *conn_ptr = NULL;
     void *conn_iface = (void *)(tr + go_offset_of(ot, (go_offset){.v = _grpc_st_conn_pos}));
+    if (grpc_server_conn_info_walk(conn_iface, conn)) {
+        return;
+    }
     bpf_probe_read_user(&conn_type, sizeof(conn_type), conn_iface);
     bpf_probe_read_user(&conn_ptr, sizeof(conn_ptr), conn_iface + k_go_iface_data_offset);
 
