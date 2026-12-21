@@ -84,10 +84,26 @@ func (h HostInstance) ComposeInstance(hostPID int) string {
 	return h.HostName + ":" + strconv.Itoa(hostPID)
 }
 
+// maxCachedInstances bounds the instance IDs a decorator keeps: past it, the
+// cache starts again empty.
+const maxCachedInstances = 4096
+
+// HostNamePIDDecorator returns a Decorator that sets the instance ID and host
+// name. The decorator keeps each process's instance ID, so a span reuses the
+// string its process's previous spans got; it is called from one goroutine.
 func HostNamePIDDecorator(cfg *config.InstanceIDConfig) Decorator {
 	hi := NewHostInstance(cfg)
+	instances := map[int]string{}
 	return func(s *svc.Attrs, hostPID int) {
-		s.UID.Instance = hi.ComposeInstance(hostPID)
+		instance, ok := instances[hostPID]
+		if !ok {
+			if len(instances) >= maxCachedInstances {
+				clear(instances)
+			}
+			instance = hi.ComposeInstance(hostPID)
+			instances[hostPID] = instance
+		}
+		s.UID.Instance = instance
 		s.HostName = hi.HostName
 	}
 }

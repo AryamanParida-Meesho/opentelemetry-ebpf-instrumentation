@@ -226,15 +226,23 @@ func (md *metadataDecorator) nodeLoop(ctx context.Context) {
 	defer md.output.Close()
 	swarms.ForEachInput(ctx, md.input, klog().Debug, func(spans []request.Span) {
 		// in-place decoration and forwarding
+		var memo decorateMemo
 		for i := range spans {
-			md.do(&spans[i])
+			md.decorate(&spans[i], &memo)
 		}
 		md.output.SendCtx(ctx, spans)
 	})
 }
 
 func (md *metadataDecorator) do(span *request.Span) {
-	if podMeta, containerName := md.store.PodContainerByPIDNs(span.Pid.Namespace, span.Pid.HostPID); podMeta != nil {
+	var memo decorateMemo
+	md.decorate(span, &memo)
+}
+
+// decorate decorates the span, asking the store only what memo does not
+// already hold.
+func (md *metadataDecorator) decorate(span *request.Span, memo *decorateMemo) {
+	if podMeta, containerName := memo.podContainer(md.store, span.Pid.Namespace, span.Pid.HostPID); podMeta != nil {
 		md.applyCached(&span.Service, podMeta, containerName)
 	} else if span.Service.Metadata == nil {
 		// do not leave the service attributes map as nil
@@ -242,15 +250,61 @@ func (md *metadataDecorator) do(span *request.Span) {
 	}
 	// override the peer and host names from Kubernetes metadata, if found
 	if span.Host != "" {
-		if name, _, _ := md.store.ServiceNameNamespaceForIP(span.Host); name != "" {
+		if name := memo.serviceName(md.store, span.Host); name != "" {
 			span.HostName = name
 		}
 	}
 	if span.Peer != "" {
-		if name, _, _ := md.store.ServiceNameNamespaceForIP(span.Peer); name != "" {
+		if name := memo.serviceName(md.store, span.Peer); name != "" {
 			span.PeerName = name
 		}
 	}
+}
+
+// decorateMemo holds the store's answers for one batch of spans: a batch's
+// spans mostly come from the same few processes and talk to the same few
+// peers, and a batch is decorated in one go, so each question is asked of the
+// store once per batch.
+type decorateMemo struct {
+	pidKnown  bool
+	pidNs     uint32
+	hostPID   app.PID
+	podMeta   *ikube.CachedObjMeta
+	container string
+
+	ips    [8]ipServiceName
+	ipsLen int
+	ipNext int
+}
+
+type ipServiceName struct {
+	ip, name string
+}
+
+// podContainer is store.PodContainerByPIDNs, answered once per process.
+func (m *decorateMemo) podContainer(store *kube.Store, pidNs uint32, hostPID app.PID) (*ikube.CachedObjMeta, string) {
+	if !m.pidKnown || m.pidNs != pidNs || m.hostPID != hostPID {
+		m.podMeta, m.container = store.PodContainerByPIDNs(pidNs, hostPID)
+		m.pidKnown, m.pidNs, m.hostPID = true, pidNs, hostPID
+	}
+	return m.podMeta, m.container
+}
+
+// serviceName is the name store.ServiceNameNamespaceForIP gives the address,
+// answered once per address among the last few the batch asked about.
+func (m *decorateMemo) serviceName(store *kube.Store, ip string) string {
+	for i := 0; i < m.ipsLen; i++ {
+		if m.ips[i].ip == ip {
+			return m.ips[i].name
+		}
+	}
+	name, _, _ := store.ServiceNameNamespaceForIP(ip)
+	m.ips[m.ipNext] = ipServiceName{ip: ip, name: name}
+	m.ipNext = (m.ipNext + 1) % len(m.ips)
+	if m.ipsLen < len(m.ips) {
+		m.ipsLen++
+	}
+	return name
 }
 
 type PodEventType int

@@ -472,6 +472,33 @@ func TestDecoration(t *testing.T) {
 			"k8s.kind":            "Deployment",
 		}, deco[0].Service.Metadata)
 	})
+	t.Run("a batch decorates each span as a batch of its own would", func(t *testing.T) {
+		inf.Notify(&informer.Event{Type: informer.EventType_CREATED, Resource: &informer.ObjectMeta{
+			Name: "svc-a", Namespace: "the-ns", Kind: "Service", Ips: []string{"10.1.1.1"},
+		}})
+		var batch []request.Span
+		pids := []uint32{1012, 1034, 1012, 9999, 1034, 1012, 1056}
+		ips := []string{"10.1.1.1", "10.9.9.9", "", "10.1.1.1"}
+		for i := 0; i < 40; i++ {
+			batch = append(batch, request.Span{
+				Pid:     request.PidInfo{Namespace: pids[i%len(pids)]},
+				Service: autoNameSvc,
+				Host:    ips[i%len(ips)],
+				Peer:    ips[(i/3)%len(ips)],
+			})
+		}
+		alone := make([]request.Span, 0, len(batch))
+		for _, s := range batch {
+			inputQueue.Send([]request.Span{s})
+			deco := testutil.ReadChannel(t, outputCh, timeout)
+			require.Len(t, deco, 1)
+			alone = append(alone, deco[0])
+		}
+		inputQueue.Send(batch)
+		deco := testutil.ReadChannel(t, outputCh, timeout)
+		require.Equal(t, alone, deco)
+		assert.Equal(t, "svc-a", deco[0].HostName)
+	})
 }
 
 func TestDecorationProcessEvents(t *testing.T) {

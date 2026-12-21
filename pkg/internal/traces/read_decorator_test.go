@@ -4,6 +4,7 @@
 package traces
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -74,5 +75,17 @@ func TestReadDecorator(t *testing.T) {
 				},
 			}, outSpans)
 		})
+	}
+}
+
+func TestHostNamePIDDecoratorKeepsInstancePerProcess(t *testing.T) {
+	decorate := HostNamePIDDecorator(&config.InstanceIDConfig{OverrideHostname: "node-a"})
+	for round := range 2 {
+		for pid := 1; pid <= maxCachedInstances+10; pid++ {
+			var s svc.Attrs
+			decorate(&s, pid)
+			require.Equal(t, "node-a:"+strconv.Itoa(pid), s.UID.Instance, "round %d", round)
+			require.Equal(t, "node-a", s.HostName)
+		}
 	}
 }

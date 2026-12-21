@@ -118,6 +118,39 @@ type NameResolver struct {
 	logger         *slog.Logger
 
 	sources maps.Bits
+
+	// memo is set while a batch is resolved, and nil otherwise
+	memo *resolveMemo
+}
+
+// resolveMemo holds, for one batch, the names addresses resolved to where the
+// answer depends on the address alone: a batch's spans talk to the same few
+// peers, and a batch is resolved in one go, so each address is looked up once
+// per batch.
+type resolveMemo struct {
+	entries [8]resolvedIP
+	n, next int
+}
+
+type resolvedIP struct {
+	ip, name, ns, k8sNs string
+}
+
+func (m *resolveMemo) get(ip string) (resolvedIP, bool) {
+	for i := 0; i < m.n; i++ {
+		if m.entries[i].ip == ip {
+			return m.entries[i], true
+		}
+	}
+	return resolvedIP{}, false
+}
+
+func (m *resolveMemo) put(e resolvedIP) {
+	m.entries[m.next] = e
+	m.next = (m.next + 1) % len(m.entries)
+	if m.n < len(m.entries) {
+		m.n++
+	}
 }
 
 func NameResolutionProvider(ctxInfo *global.ContextInfo, cfg *NameResolverConfig,
@@ -171,9 +204,12 @@ func nameResolver(ctx context.Context, ctxInfo *global.ContextInfo, cfg *NameRes
 		// output channel must be closed so later stages in the pipeline can finish in cascade
 		defer output.Close()
 		swarms.ForEachInput(ctx, in, nrlog().Debug, func(spans []request.Span) {
+			var memo resolveMemo
+			nr.memo = &memo
 			for i := range spans {
 				nr.resolveNames(&spans[i])
 			}
+			nr.memo = nil
 			output.SendCtx(ctx, spans)
 		})
 	}, nil
@@ -329,6 +365,24 @@ func (nr *NameResolver) dnsResolve(svc *svc.Attrs, ip string) (string, string, s
 		return "", "", ""
 	}
 
+	if nr.memo != nil {
+		if e, ok := nr.memo.get(ip); ok {
+			return e.name, e.ns, e.k8sNs
+		}
+	}
+	if n, ns, k8sNs, ok := nr.resolveByAddress(ip); ok {
+		if nr.memo != nil {
+			nr.memo.put(resolvedIP{ip: ip, name: n, ns: ns, k8sNs: k8sNs})
+		}
+		return n, ns, k8sNs
+	}
+	return nr.resolveForService(svc, ip)
+}
+
+// resolveByAddress resolves the address from the sources whose answer depends
+// on the address alone. ok is false when the answer is left to the sources
+// that also read the span's service.
+func (nr *NameResolver) resolveByAddress(ip string) (name, ns, k8sNs string, ok bool) {
 	if nr.sources.Has(ResolverK8s) && nr.store != nil {
 		ipAddr := net.ParseIP(ip)
 
@@ -336,17 +390,27 @@ func (nr *NameResolver) dnsResolve(svc *svc.Attrs, ip string) (string, string, s
 			n, ns, k8sNs := nr.resolveFromK8s(ip)
 
 			if n != "" {
-				return n, ns, k8sNs
+				return n, ns, k8sNs, true
 			}
 		}
 	}
 
 	if nr.cloudInventory != nil {
 		if name, ok := nr.cloudInventory.ServiceNameForIP(ip); ok {
-			return name, "", ""
+			return name, "", "", true
 		}
 	}
 
+	// without the service-reading sources, no name is the answer for the address
+	if !(nr.sources.Has(ResolverRDNS) && nr.dnsCache != nil) && !nr.sources.Has(ResolverDNS) {
+		return "", "", "", true
+	}
+	return "", "", "", false
+}
+
+// resolveForService resolves the address from the sources whose answer reads
+// the span's service, as dnsResolve does after the address-only sources.
+func (nr *NameResolver) resolveForService(svc *svc.Attrs, ip string) (string, string, string) {
 	if nr.sources.Has(ResolverRDNS) && nr.dnsCache != nil {
 		if n := nr.resolveRDNS(ip); n != "" {
 			return nr.cleanName(svc, ip, n), svc.UID.Namespace, ""
