@@ -192,6 +192,16 @@ func (i *int64Inst) Add(ctx context.Context, val int64, opts ...metric.AddOption
 	i.aggregate(ctx, val, c.Attributes())
 }
 
+// AddSet is Add with a single metric.WithAttributeSet(set) option, taking the
+// set itself: the measurement is the same, and no option is built for it.
+func (i *int64Inst) AddSet(ctx context.Context, val int64, set attribute.Set) {
+	if set.Len() == 0 {
+		// Add hands an empty option set over as the empty set
+		set = *attribute.EmptySet()
+	}
+	i.aggregate(ctx, val, set)
+}
+
 func (i *int64Inst) Record(ctx context.Context, val int64, opts ...metric.RecordOption) {
 	c := metric.NewRecordConfig(opts)
 	i.aggregate(ctx, val, c.Attributes())

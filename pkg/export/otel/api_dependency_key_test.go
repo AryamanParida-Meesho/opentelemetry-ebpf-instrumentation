@@ -4,6 +4,8 @@
 package otel
 
 import (
+	"math/rand/v2"
+	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -141,4 +143,33 @@ func TestAPIDep_MatchKeyKeepsVersionsApart(t *testing.T) {
 		keys[a["dst_key"]] = true
 	}
 	assert.Equal(t, map[string]bool{"GET /api/1.0/orders": true, "GET /api/2.0/orders": true}, keys)
+}
+
+func TestGRPCFullMethodAgreesWithExpression(t *testing.T) {
+	expr := regexp.MustCompile(`^/?([A-Za-z_][\w.]*\.[A-Za-z_]\w*/[A-Za-z_]\w*)$`)
+	check := func(path string) {
+		t.Helper()
+		got, ok := grpcFullMethod(path)
+		m := expr.FindStringSubmatch(path)
+		if (m != nil) != ok || (ok && got != m[1]) {
+			t.Fatalf("path %q: got %q %v, expression %q", path, got, ok, m)
+		}
+	}
+	for _, p := range []string{
+		"", "/", "//", "/a.B/c", "a.B/c", "/pkg.v1.Svc/Get", "pkg.v1.Svc/Get", "/pkg.Svc/", "/pkg./m",
+		"/.a/m", "/a./m", "/a.1/m", "/a._/m", "/_a._b/_c", "/a.b/c/d", "/a.b/c.d", "/a/b", "/1a.b/c",
+		"/a.b/1c", "/a..b/c", "/a.b.c/d0", "//a.b/c", "/a.b/c\n", "/a-b.c/d", "/a.b/ c", "/api/v1/users",
+		"/Svc/Method", "/x.Y/Z?q=1", "a.b/c", "/é.b/c", "/a.b/é",
+	} {
+		check(p)
+	}
+	alphabet := "aZ_0./-x.é"
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 200000 {
+		b := make([]byte, r.IntN(12))
+		for i := range b {
+			b[i] = alphabet[r.IntN(len(alphabet))]
+		}
+		check(string(b))
+	}
 }

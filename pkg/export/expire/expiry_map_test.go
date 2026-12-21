@@ -118,3 +118,27 @@ func TestExpiryMap_GetOrCreateKeySharesEntriesWithLabels(t *testing.T) {
 	})
 	assert.Zero(t, allocs, "finding an existing entry must not allocate")
 }
+
+func TestExpiryMap_GetKeyRefreshesWhatItFinds(t *testing.T) {
+	now := time.Unix(1000, 0)
+	em := NewExpiryMap[string](func() time.Time { return now }, time.Minute)
+	key := []byte("stored")
+	em.GetOrCreateKey(key, func() string { return "value" })
+
+	_, ok := em.GetKey([]byte("missing"))
+	assert.False(t, ok)
+	assert.Len(t, em.All(), 1, "a missed lookup stores nothing")
+
+	now = now.Add(50 * time.Second)
+	value, ok := em.GetKey(key)
+	assert.True(t, ok)
+	assert.Equal(t, "value", value)
+
+	now = now.Add(50 * time.Second)
+	assert.Empty(t, em.DeleteExpired(), "the lookup restarted the entry's time to live")
+	now = now.Add(61 * time.Second)
+	assert.Equal(t, []string{"value"}, em.DeleteExpired())
+
+	allocs := testing.AllocsPerRun(100, func() { em.GetKey(key) })
+	assert.Zero(t, allocs)
+}

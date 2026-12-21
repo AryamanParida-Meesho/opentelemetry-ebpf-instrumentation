@@ -5,6 +5,7 @@ package otel // import "go.opentelemetry.io/obi/pkg/export/otel"
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -15,9 +16,13 @@ import (
 	"go.opentelemetry.io/obi/pkg/export/attributes"
 	"go.opentelemetry.io/obi/pkg/export/expire"
 	"go.opentelemetry.io/obi/pkg/export/otel/metric/api/metric"
+	"go.opentelemetry.io/obi/pkg/internal/helpers/coarseclock"
 )
 
-var timeNow = time.Now
+// timeNow is the clock metric entries and reporters are stamped with on every
+// record: stamps are compared with expiry times of a TTL, so the coarse clock
+// serves them.
+var timeNow = coarseclock.Now
 
 func plog() *slog.Logger {
 	return slog.With("component", "otel.Expirer")
@@ -87,13 +92,21 @@ func (ex *Expirer[Record, Metric, ValType]) ForRecord(r Record, extraAttrs ...at
 	// The label key is built in a reused buffer, and the attribute set is built
 	// (sorted and hashed) only the first time a label combination is seen: a
 	// record whose labels were seen before allocates nothing here.
+	// Entries are stored under the key of the sanitized attributes. A record
+	// whose string values are all valid UTF-8 has the same key with its values
+	// as they are, so it is looked up first without sanitizing them; any other
+	// record misses that lookup and is keyed by its sanitized attributes.
 	buf := recordKeyBufs.Get().(*[]byte)
-	key := ex.appendRecordKey((*buf)[:0], r, extraAttrs)
-	set := ex.entries.GetOrCreateKey(key, func() attribute.Set {
-		keyVals := ex.recordAttributes(r, extraAttrs...)
-		ex.log.Debug("storing new metric label set", "labels", keyVals)
-		return attribute.NewSet(keyVals...)
-	})
+	key := ex.appendRecordKey((*buf)[:0], r, extraAttrs, false)
+	set, found := ex.entries.GetKey(key)
+	if !found {
+		key = ex.appendRecordKey(key[:0], r, extraAttrs, true)
+		set = ex.entries.GetOrCreateKey(key, func() attribute.Set {
+			keyVals := ex.recordAttributes(r, extraAttrs...)
+			ex.log.Debug("storing new metric label set", "labels", keyVals)
+			return attribute.NewSet(keyVals...)
+		})
+	}
 	*buf = key
 	recordKeyBufs.Put(buf)
 	return ex.metric, set
@@ -106,24 +119,72 @@ var recordKeyBufs = sync.Pool{New: func() any {
 }}
 
 // appendRecordKey appends the key that identifies the record's attributes to dst.
-// Getters omit attributes they have no value for, so the key carries each
-// attribute's name next to its value: otherwise two records that omit different
-// attributes could share a key.
-func (ex *Expirer[Record, Metric, ValType]) appendRecordKey(dst []byte, m Record, extraAttrs []attribute.KeyValue) []byte {
-	for _, attr := range ex.attrs {
-		kv := sanitizeKeyValue(attr.Get(m))
+// Getters omit attributes they have no value for, so the key names each
+// attribute next to its value: otherwise two records that omit different
+// attributes could share a key. An attribute of the expirer is named by its
+// position in ex.attrs, which never changes; an extra attribute by its key.
+// Every value carries its type and length, so no two attribute lists share a
+// key. The key is only ever compared with keys this expirer built. With
+// sanitized, the key is that of the attributes recordAttributes returns;
+// without it, string values are keyed as the getters return them, which is
+// the same key whenever every string value is valid UTF-8. A string value is
+// keyed by its own bytes, so a key with a string that is not valid UTF-8 is
+// never the key of sanitized attributes; values of other types go through
+// text that may already replace bytes, so they are always sanitized first.
+func (ex *Expirer[Record, Metric, ValType]) appendRecordKey(dst []byte, m Record, extraAttrs []attribute.KeyValue, sanitized bool) []byte {
+	for i, attr := range ex.attrs {
+		kv := attr.Get(m)
+		if sanitized || kv.Value.Type() != attribute.STRING {
+			kv = sanitizeKeyValue(kv)
+		}
 		if !kv.Valid() {
 			continue
 		}
-		dst = expire.AppendLabelsKey(dst, string(kv.Key))
-		dst = expire.AppendLabelsKey(dst, kv.Value.Emit())
+		if i < recordKeyExtra {
+			dst = append(dst, byte(i))
+		} else {
+			dst = appendRecordKeyString(append(dst, recordKeyExtra), string(kv.Key))
+		}
+		dst = appendRecordKeyValue(dst, kv.Value)
 	}
 	for i := range extraAttrs {
-		kv := sanitizeKeyValue(extraAttrs[i])
-		dst = expire.AppendLabelsKey(dst, string(kv.Key))
-		dst = expire.AppendLabelsKey(dst, kv.Value.Emit())
+		kv := extraAttrs[i]
+		if sanitized || kv.Value.Type() != attribute.STRING {
+			kv = sanitizeKeyValue(kv)
+		}
+		dst = appendRecordKeyString(append(dst, recordKeyExtra), string(kv.Key))
+		dst = appendRecordKeyValue(dst, kv.Value)
 	}
 	return dst
+}
+
+// recordKeyExtra marks a key part named by its attribute key rather than by
+// its position.
+const recordKeyExtra = 0xff
+
+func appendRecordKeyString(dst []byte, s string) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(s)))
+	return append(dst, s...)
+}
+
+// appendRecordKeyValue appends the value's type and its value: strings and
+// numbers directly, any other type as the text Emit gives it.
+func appendRecordKeyValue(dst []byte, v attribute.Value) []byte {
+	t := v.Type()
+	dst = append(dst, byte(t))
+	switch t {
+	case attribute.STRING:
+		return appendRecordKeyString(dst, v.AsString())
+	case attribute.INT64:
+		return binary.AppendVarint(dst, v.AsInt64())
+	case attribute.BOOL:
+		if v.AsBool() {
+			return append(dst, 1)
+		}
+		return append(dst, 0)
+	default:
+		return appendRecordKeyString(dst, v.Emit())
+	}
 }
 
 // recordAttributes returns the record's attributes, as appendRecordKey keys them.

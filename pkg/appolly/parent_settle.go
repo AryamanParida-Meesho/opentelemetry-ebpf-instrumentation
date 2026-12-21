@@ -8,8 +8,6 @@ import (
 	"context"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
-
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
 	"go.opentelemetry.io/obi/pkg/pipe/swarm"
@@ -52,7 +50,7 @@ type parentSettler struct {
 	output *msg.Queue[[]request.Span]
 	maxTx  time.Duration
 
-	ends *lru.Cache[spanKey, int64]
+	ends *spanEnds
 	// held children by the parent they wait for; order tracks deadlines
 	held  map[spanKey][]*list.Element
 	order *list.List // of heldSpan
@@ -65,15 +63,10 @@ func SettleConditionalParents(
 	input, output *msg.Queue[[]request.Span],
 ) swarm.InstanceFunc {
 	return func(_ context.Context) (swarm.RunFunc, error) {
-		ends, err := lru.New[spanKey, int64](seenSpanEnds)
-		if err != nil {
-			return nil, err
-		}
-
 		s := &parentSettler{
 			output: output,
 			maxTx:  maxTx,
-			ends:   ends,
+			ends:   newSpanEnds(seenSpanEnds),
 			held:   map[spanKey][]*list.Element{},
 			order:  list.New(),
 		}
@@ -121,7 +114,7 @@ func (s *parentSettler) process(ctx context.Context, spans []request.Span) {
 
 		// every span is a potential parent for children that arrived first
 		key := spanKey{traceID: span.TraceID, spanID: span.SpanID}
-		s.ends.Add(key, span.End)
+		s.ends.add(key, span.End)
 		if released := s.release(key, span.End); len(released) > 0 {
 			if out == nil {
 				out = make([]request.Span, 0, len(spans)+len(released))
@@ -132,7 +125,7 @@ func (s *parentSettler) process(ctx context.Context, spans []request.Span) {
 
 		if span.ParentConditional && span.ParentSpanID.IsValid() {
 			parent := spanKey{traceID: span.TraceID, spanID: span.ParentSpanID}
-			end, ok := s.ends.Get(parent)
+			end, ok := s.ends.get(parent)
 			if !ok {
 				s.hold(ctx, parent, *span)
 				continue
@@ -259,4 +252,33 @@ func (s *parentSettler) flush(ctx context.Context) {
 	if len(out) > 0 {
 		s.output.SendCtx(ctx, out)
 	}
+}
+
+// spanEnds remembers the end of the latest spans the settler saw: at least
+// the last limit of them, and up to twice that. The settler's one loop is its
+// only user, so it takes no lock, and remembering a span allocates nothing
+// once both generations have grown.
+type spanEnds struct {
+	cur, prev map[spanKey]int64
+	limit     int
+}
+
+func newSpanEnds(limit int) *spanEnds {
+	return &spanEnds{cur: map[spanKey]int64{}, prev: map[spanKey]int64{}, limit: limit}
+}
+
+func (e *spanEnds) add(k spanKey, end int64) {
+	if len(e.cur) >= e.limit {
+		e.prev, e.cur = e.cur, e.prev
+		clear(e.cur)
+	}
+	e.cur[k] = end
+}
+
+func (e *spanEnds) get(k spanKey) (int64, bool) {
+	if end, ok := e.cur[k]; ok {
+		return end, true
+	}
+	end, ok := e.prev[k]
+	return end, ok
 }

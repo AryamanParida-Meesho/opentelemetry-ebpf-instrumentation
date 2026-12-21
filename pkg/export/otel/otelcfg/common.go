@@ -319,7 +319,9 @@ var emptyUID = svc.UID{}
 // For retrieves the associated item for the given service name, or
 // creates a new one if it does not exist
 func (rp *ReporterPool[K, T]) For(service K) (T, error) {
-	rp.expireOldReporters()
+	// one clock reading serves the expiry check and the access time
+	now := rp.clock()
+	rp.expireOldReportersAt(now)
 	// optimization: do not query the resources' cache if the
 	// previously processed span belongs to the same service name
 	// as the current.
@@ -340,7 +342,7 @@ func (rp *ReporterPool[K, T]) For(service K) (T, error) {
 	}
 	// we need to update the last access for that reporter, to avoid it
 	// being expired after the TTL
-	rp.lastReporter.lastAccess = rp.clock()
+	rp.lastReporter.lastAccess = now
 	return rp.lastReporter.value, nil
 }
 
@@ -373,10 +375,9 @@ func (rp *ReporterPool[K, T]) ForEach(fn func(svc.UID, T)) {
 	}
 }
 
-// expireOldReporters will remove the metrics reporters that haven't been accessed
-// during the last TTL period
-func (rp *ReporterPool[K, T]) expireOldReporters() {
-	now := rp.clock()
+// expireOldReportersAt will remove the metrics reporters that haven't been
+// accessed during the TTL period before now
+func (rp *ReporterPool[K, T]) expireOldReportersAt(now time.Time) {
 	if now.Sub(rp.lastExpiration) < rp.ttl {
 		return
 	}

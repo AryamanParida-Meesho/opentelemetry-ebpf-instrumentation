@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -26,16 +25,13 @@ var (
 func testSettler(t *testing.T, maxTx time.Duration) (*parentSettler, <-chan []request.Span) {
 	t.Helper()
 
-	ends, err := lru.New[spanKey, int64](128)
-	require.NoError(t, err)
-
 	output := msg.NewQueue[[]request.Span](msg.ChannelBufferLen(16))
 	out := output.Subscribe()
 
 	return &parentSettler{
 		output: output,
 		maxTx:  maxTx,
-		ends:   ends,
+		ends:   newSpanEnds(128),
 		held:   map[spanKey][]*list.Element{},
 		order:  list.New(),
 	}, out
@@ -292,4 +288,22 @@ func TestSettleBatchKeepsOrderAroundHeldAndReleasedSpans(t *testing.T) {
 	assert.Equal(t, [8]byte{7, 9}, [8]byte(got[2].SpanID))
 	assert.Equal(t, [8]byte{5, 9}, [8]byte(got[3].SpanID))
 	assert.Zero(t, s.order.Len())
+}
+
+func TestSpanEndsKeepsAtLeastTheLimit(t *testing.T) {
+	e := newSpanEnds(4)
+	key := func(i int) spanKey { return spanKey{spanID: [8]byte{byte(i)}} }
+	for i := range 20 {
+		e.add(key(i), int64(i))
+		for back := 0; back < 4 && back <= i; back++ {
+			end, ok := e.get(key(i - back))
+			require.True(t, ok, "span %d after adding %d", i-back, i)
+			require.Equal(t, int64(i-back), end)
+		}
+	}
+	_, ok := e.get(key(0))
+	require.False(t, ok)
+	e.add(key(19), 100)
+	end, _ := e.get(key(19))
+	require.Equal(t, int64(100), end)
 }

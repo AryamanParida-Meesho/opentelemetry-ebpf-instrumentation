@@ -47,6 +47,10 @@ type attributeFreeSampler struct {
 // span's name or attributes.
 func (attributeFreeSampler) IgnoresSpanAttributes() bool { return true }
 
+// ReadsOnlyParentFlags reports that of the parent span context the sampler reads
+// only whether it is valid and remote, its trace flags and its trace state.
+func (attributeFreeSampler) ReadsOnlyParentFlags() bool { return true }
+
 func (s *SamplerConfig) sdkSampler() trace.Sampler {
 	defaultSampler := func() trace.Sampler {
 		return trace.ParentBased(trace.AlwaysSample())

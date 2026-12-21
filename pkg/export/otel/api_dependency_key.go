@@ -14,7 +14,6 @@ package otel
 
 import (
 	"log/slog"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -25,7 +24,52 @@ import (
 // grpcFullMethod matches a gRPC method path in either form a span carries:
 // "/pkg.Service/Method" or "pkg.Service/Method". An HTTP/2 stream read as
 // plain HTTP carries the same path as a gRPC span of the same call.
-var grpcFullMethod = regexp.MustCompile(`^/?([A-Za-z_][\w.]*\.[A-Za-z_]\w*/[A-Za-z_]\w*)$`)
+// grpcFullMethod returns the gRPC full method a path names, package.Service/Method
+// with or without the leading slash, as the expression
+// ^/?([A-Za-z_][\w.]*\.[A-Za-z_]\w*/[A-Za-z_]\w*)$ captures it, without running one.
+// The service holds letters, digits, '_' and '.', starts with a letter or '_'
+// and has a dot followed by a letter or '_'; the method is a letter or '_'
+// followed by letters, digits or '_'.
+func grpcFullMethod(path string) (string, bool) {
+	s := strings.TrimPrefix(path, "/")
+	slash := strings.IndexByte(s, '/')
+	if slash < 0 {
+		return "", false
+	}
+	service, method := s[:slash], s[slash+1:]
+	if !isIdentStart(service) || !isIdentStart(method) {
+		return "", false
+	}
+	for i := 1; i < len(method); i++ {
+		if !isWordByte(method[i]) {
+			return "", false
+		}
+	}
+	for i := 1; i < len(service); i++ {
+		if c := service[i]; c != '.' && !isWordByte(c) {
+			return "", false
+		}
+	}
+	dot := strings.LastIndexByte(service, '.')
+	if dot < 1 || !isIdentStart(service[dot+1:]) {
+		return "", false
+	}
+	return s, true
+}
+
+// isIdentStart says whether s starts with a letter or '_'.
+func isIdentStart(s string) bool {
+	if s == "" {
+		return false
+	}
+	c := s[0]
+	return c == '_' || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+}
+
+// isWordByte says whether c is in \w: a letter, a digit or '_'.
+func isWordByte(c byte) bool {
+	return c == '_' || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9')
+}
 
 // apiDepKeyShape is the path classifier for keys, with the default settings
 // on every Beyla. A nil classifier makes keys fall back to span names.
@@ -47,8 +91,8 @@ var apiDepKeyShape = sync.OnceValue(func() *clusterurl.ClusterURLClassifier {
 func apiDepKey(span *request.Span) string {
 	grpc := span.Type == request.EventTypeGRPC || span.Type == request.EventTypeGRPCClient
 	if grpc || span.IsHTTPSpan() {
-		if m := grpcFullMethod.FindStringSubmatch(span.Path); m != nil {
-			return m[1]
+		if m, ok := grpcFullMethod(span.Path); ok {
+			return m
 		}
 	}
 	if !span.IsHTTPSpan() || span.Path == "" {

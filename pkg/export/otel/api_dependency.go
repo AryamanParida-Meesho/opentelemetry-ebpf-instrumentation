@@ -85,6 +85,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/appolly/app"
 	"go.opentelemetry.io/obi/pkg/appolly/app/request"
 	attr "go.opentelemetry.io/obi/pkg/export/attributes/names"
+	"go.opentelemetry.io/obi/pkg/internal/helpers/coarseclock"
 )
 
 const (
@@ -100,6 +101,8 @@ const (
 
 	apiDepMaxTraces          = 16384 // traces remembered per service instance
 	apiDepMaxCallsPerTrace   = 64    // buffered egress calls per trace
+	apiDepMaxFreeCallLists   = 256   // emptied call lists kept for the next traces
+	apiDepMaxFreeCallList    = 16    // calls a kept list holds at most
 	apiDepMaxEntriesPerTrace = 16    // entry spans remembered per trace
 	apiDepMaxLinksPerTrace   = 32    // internal spans remembered per trace
 	apiDepMaxLinkDepth       = 8     // internal spans followed up to an entry
@@ -229,17 +232,22 @@ type apiDepTracker struct {
 	overfl  instrument.Int64Counter
 	entries instrument.Int64Counter
 	now     func() time.Time
+	// stamp is the clock calls and entries are stamped with as they arrive:
+	// stamps are compared only with the settle time and the longest wait
+	stamp func() time.Time
 
 	traces map[trace2.TraceID]*apiDepTrace
 	// named remembers, per dialed address, port and match key, the host and
 	// API name this process's calls carried on the wire there (namedPeerKey)
-	named     map[string]apiDepNamedPeer
-	namedFIFO []string
+	named     map[apiDepNamedKey]apiDepNamedPeer
+	namedFIFO []apiDepNamedKey
 	// conns holds the host each connection whose host went unread was named
 	// after (connKey), so its calls agree on one
-	conns     map[string]apiDepUnreadConn
-	connsFIFO []string
+	conns     map[apiDepConnKey]apiDepUnreadConn
+	connsFIFO []apiDepConnKey
 	fifo      []trace2.TraceID // insertion order for capped eviction
+	// freeCalls holds emptied call lists for the next traces' calls
+	freeCalls [][]apiDepCall
 	// waiting holds the traces that have calls not yet attributed.
 	waiting map[trace2.TraceID]struct{}
 	pairs   map[[4]string]struct{}
@@ -293,9 +301,10 @@ func newAPIDepTracker(ctx context.Context, counter, overflow, entries instrument
 		overfl:  overflow,
 		entries: entries,
 		now:     time.Now,
+		stamp:   coarseclock.Now,
 		traces:  map[trace2.TraceID]*apiDepTrace{},
-		named:   map[string]apiDepNamedPeer{},
-		conns:   map[string]apiDepUnreadConn{},
+		named:   map[apiDepNamedKey]apiDepNamedPeer{},
+		conns:   map[apiDepConnKey]apiDepUnreadConn{},
 		waiting: map[trace2.TraceID]struct{}{},
 		pairs:   map[[4]string]struct{}{},
 		keys:    map[[4]string]map[string]struct{}{},
@@ -357,25 +366,37 @@ func (a *apiDepTracker) Span(span *request.Span) {
 		key = apiDepKey(span)
 	}
 
+	buf := apiDepRecordBufs.Get().(*[]apiDepRecord)
+	records := (*buf)[:0]
 	a.mu.Lock()
-	var records []apiDepRecord
-	var entry *apiDepEntry
+	var entry apiDepEntry
+	var hasEntry bool
 	switch {
 	case isCall:
-		records = a.addEgressLocked(span, peer, key)
+		records = a.addEgressLocked(records, span, peer, key)
 	case isEntry:
-		records, entry = a.addEntryLocked(span, peer, key)
+		records, entry, hasEntry = a.addEntryLocked(records, span, peer, key)
 	default:
-		records = a.addLinkLocked(span)
+		records = a.addLinkLocked(records, span)
 	}
 	records = a.joinProxyForwardsLocked(records)
 	a.mu.Unlock()
 
-	if entry != nil {
-		a.recordEntry(entry, cluster, local)
+	if hasEntry {
+		a.recordEntry(&entry, cluster, local)
 	}
 	a.record(records, cluster, local)
+	clear(records)
+	*buf = records[:0]
+	apiDepRecordBufs.Put(buf)
 }
+
+// apiDepRecordBufs holds the lists a span's records are gathered in: each
+// list is counted before the span's call returns, so the next span reuses it.
+var apiDepRecordBufs = sync.Pool{New: func() any {
+	buf := make([]apiDepRecord, 0, 8)
+	return &buf
+}}
 
 // isEntrySpan says whether a span is a request into the service (server) or a
 // message it consumes. Internal spans, such as those an app's OTel SDK starts,
@@ -443,12 +464,12 @@ func apiDepServerAddr(span *request.Span) string {
 	}
 }
 
-func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, key string) []apiDepRecord {
+func (a *apiDepTracker) addEgressLocked(dst []apiDepRecord, span *request.Span, server apiDepPlace, key string) []apiDepRecord {
 	call := apiDepCall{
 		parentID:   span.ParentSpanID,
 		start:      span.RequestStart,
 		end:        span.End,
-		arrived:    a.now(),
+		arrived:    a.stamp(),
 		dstAPI:     span.TraceName(),
 		dstKey:     key,
 		serverAddr: apiDepHost(apiDepServerAddr(span)),
@@ -461,13 +482,39 @@ func (a *apiDepTracker) addEgressLocked(span *request.Span, server apiDepPlace, 
 	a.nameFromPeersLocked(span, &call)
 	t := a.traceLocked(span.TraceID)
 	if e := t.entryFor(call.parentID); e != nil {
-		return []apiDepRecord{{entry: *e, call: call, join: joinSpan}}
+		return append(dst, apiDepRecord{entry: *e, call: call, join: joinSpan})
 	}
 	if len(t.calls) < apiDepMaxCallsPerTrace {
+		if t.calls == nil {
+			t.calls = a.callListLocked()
+		}
 		t.calls = append(t.calls, call)
 		a.waiting[span.TraceID] = struct{}{}
 	}
-	return nil
+	return dst
+}
+
+// callListLocked returns an empty list for a trace's waiting calls, one an
+// earlier trace emptied when there is one.
+func (a *apiDepTracker) callListLocked() []apiDepCall {
+	n := len(a.freeCalls)
+	if n == 0 {
+		return nil
+	}
+	list := a.freeCalls[n-1]
+	a.freeCalls[n-1] = nil
+	a.freeCalls = a.freeCalls[:n-1]
+	return list
+}
+
+// keepCallsLocked is keepCalls that keeps an emptied list, when it is small,
+// for the next trace's calls.
+func (a *apiDepTracker) keepCallsLocked(all, kept []apiDepCall) []apiDepCall {
+	got := keepCalls(all, kept)
+	if got == nil && cap(all) > 0 && cap(all) <= apiDepMaxFreeCallList && len(a.freeCalls) < apiDepMaxFreeCallLists {
+		a.freeCalls = append(a.freeCalls, all[:0])
+	}
+	return got
 }
 
 // apiDepNamedPeer is the host, and the API name under it, that one dialed
@@ -486,8 +533,15 @@ type apiDepNamedPeer struct {
 // instance (a few hundred bytes each).
 const apiDepMaxNamedPeers = 1024
 
-func namedPeerKey(span *request.Span, dstKey string) string {
-	return span.Host + " " + strconv.Itoa(span.HostPort) + " " + dstKey
+// apiDepNamedKey is an address dialed and the key of a call made to it.
+type apiDepNamedKey struct {
+	host   string
+	port   int
+	dstKey string
+}
+
+func namedPeerKey(span *request.Span, dstKey string) apiDepNamedKey {
+	return apiDepNamedKey{host: span.Host, port: span.HostPort, dstKey: dstKey}
 }
 
 // apiDepUnreadConn is the host a connection whose host went unread was named
@@ -500,8 +554,16 @@ type apiDepUnreadConn struct {
 	conflict bool
 }
 
-func connKey(span *request.Span) string {
-	return span.Peer + " " + strconv.Itoa(span.PeerPort) + " " + span.Host + " " + strconv.Itoa(span.HostPort)
+// apiDepConnKey is a connection: its two ends.
+type apiDepConnKey struct {
+	peer     string
+	peerPort int
+	host     string
+	hostPort int
+}
+
+func connKey(span *request.Span) apiDepConnKey {
+	return apiDepConnKey{peer: span.Peer, peerPort: span.PeerPort, host: span.Host, hostPort: span.HostPort}
 }
 
 // unreadConnHostLocked returns the host the call's connection takes for a key
@@ -575,7 +637,7 @@ func (a *apiDepTracker) nameFromPeersLocked(span *request.Span, c *apiDepCall) {
 	}
 }
 
-func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace, key string) ([]apiDepRecord, *apiDepEntry) {
+func (a *apiDepTracker) addEntryLocked(dst []apiDepRecord, span *request.Span, client apiDepPlace, key string) ([]apiDepRecord, apiDepEntry, bool) {
 	entry := apiDepEntry{
 		spanID: span.SpanID,
 		start:  span.RequestStart,
@@ -585,7 +647,7 @@ func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace, k
 		host:   entryHost(span),
 		client: client,
 	}
-	records := a.rememberEntryLocked(span.TraceID, entry)
+	records := a.rememberEntryLocked(dst, span.TraceID, entry)
 	if a.proxy == apiDepProxyYes {
 		a.rememberKindLocked(entry)
 	}
@@ -594,40 +656,43 @@ func (a *apiDepTracker) addEntryLocked(span *request.Span, client apiDepPlace, k
 	if span.AliasTraceID.IsValid() && span.AliasTraceID != span.TraceID {
 		alias := entry
 		alias.viaAlias = true
-		records = append(records, a.rememberEntryLocked(span.AliasTraceID, alias)...)
+		records = a.rememberEntryLocked(records, span.AliasTraceID, alias)
 	}
-	return records, &entry
+	return records, entry, true
 }
 
 // rememberEntryLocked stores the entry for its trace and attributes the calls
 // that name it as their parent. The rest wait for the sweeper.
-func (a *apiDepTracker) rememberEntryLocked(id trace2.TraceID, entry apiDepEntry) []apiDepRecord {
+func (a *apiDepTracker) rememberEntryLocked(dst []apiDepRecord, id trace2.TraceID, entry apiDepEntry) []apiDepRecord {
 	t := a.traceLocked(id)
 	if len(t.entries) < apiDepMaxEntriesPerTrace {
 		t.entries = append(t.entries, entry)
 	}
-	t.lastEntry = a.now()
+	t.lastEntry = a.stamp()
 
 	if entry.viaAlias {
-		return nil
+		return dst
 	}
-	return t.takeCallsUnder(entry.spanID)
+	return a.takeCallsUnderLocked(dst, t, entry.spanID)
 }
 
-// takeCallsUnder attributes the waiting calls whose parent is the span, or an
-// internal span below it, to that span's entry
-func (t *apiDepTrace) takeCallsUnder(span trace2.SpanID) []apiDepRecord {
-	var records []apiDepRecord
+// takeCallsUnderLocked attributes the trace's waiting calls whose parent is
+// the span, or an internal span below it, to that span's entry, appending
+// their records to dst.
+func (a *apiDepTracker) takeCallsUnderLocked(dst []apiDepRecord, t *apiDepTrace, span trace2.SpanID) []apiDepRecord {
+	if len(t.calls) == 0 {
+		return dst
+	}
 	kept := t.calls[:0]
 	for _, c := range t.calls {
 		if e := t.entryFor(c.parentID); c.parentID.IsValid() && e != nil && e.spanID == span {
-			records = append(records, apiDepRecord{entry: *e, call: c, join: joinSpan})
+			dst = append(dst, apiDepRecord{entry: *e, call: c, join: joinSpan})
 			continue
 		}
 		kept = append(kept, c)
 	}
-	t.calls = keepCalls(t.calls, kept)
-	return records
+	t.calls = a.keepCallsLocked(t.calls, kept)
+	return dst
 }
 
 // keepCalls returns the calls still waiting, reusing the list's array. Slots
@@ -644,23 +709,23 @@ func keepCalls(all, kept []apiDepCall) []apiDepCall {
 
 // addLinkLocked remembers an internal span under its parent; calls already
 // waiting under it may now reach their entry
-func (a *apiDepTracker) addLinkLocked(span *request.Span) []apiDepRecord {
+func (a *apiDepTracker) addLinkLocked(dst []apiDepRecord, span *request.Span) []apiDepRecord {
 	if !span.ParentSpanID.IsValid() {
-		return nil
+		return dst
 	}
 	t := a.traceLocked(span.TraceID)
 	if t.links == nil {
 		t.links = map[trace2.SpanID]trace2.SpanID{}
 	}
 	if len(t.links) >= apiDepMaxLinksPerTrace {
-		return nil
+		return dst
 	}
 	t.links[span.SpanID] = span.ParentSpanID
 	e := t.entryFor(span.SpanID)
 	if e == nil {
-		return nil
+		return dst
 	}
-	return t.takeCallsUnder(e.spanID)
+	return a.takeCallsUnderLocked(dst, t, e.spanID)
 }
 
 // traceLocked returns the trace's state, creating it (and evicting the oldest
@@ -669,16 +734,31 @@ func (a *apiDepTracker) traceLocked(id trace2.TraceID) *apiDepTrace {
 	if t := a.traces[id]; t != nil {
 		return t
 	}
+	var t *apiDepTrace
 	if len(a.fifo) >= apiDepMaxTraces {
 		oldest := a.fifo[0]
 		a.fifo = a.fifo[1:]
+		// the evicted trace's state is taken over by the new one
+		t = a.traces[oldest]
 		delete(a.traces, oldest)
 		delete(a.waiting, oldest)
 	}
-	t := &apiDepTrace{}
+	if t == nil {
+		t = &apiDepTrace{}
+	} else {
+		a.resetTraceLocked(t)
+	}
 	a.traces[id] = t
 	a.fifo = append(a.fifo, id)
 	return t
+}
+
+// resetTraceLocked empties an evicted trace for a new one, keeping its entry
+// list and handing its call list back.
+func (a *apiDepTracker) resetTraceLocked(t *apiDepTrace) {
+	a.keepCallsLocked(t.calls, nil)
+	clear(t.entries)
+	*t = apiDepTrace{entries: t.entries[:0]}
 }
 
 // sweep attributes every waiting call whose wait is over.
@@ -708,7 +788,7 @@ func (a *apiDepTracker) sweep(now time.Time) {
 			}
 		}
 		if left {
-			t.calls = keepCalls(t.calls, kept)
+			t.calls = a.keepCallsLocked(t.calls, kept)
 		}
 		if len(t.calls) == 0 {
 			delete(a.waiting, id)
@@ -1076,9 +1156,18 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 		return
 	}
 	a.mu.Lock()
-	matchKey := a.boundedKeyLocked([4]string{"entry", e.api, e.host}, e.key)
-	key := apiDepEntryKey{api: e.api, key: matchKey, host: e.host, client: e.client}
 	instance := a.instance
+	// a label set stored under the entry's own key holds that key as its
+	// match key: the key was within the per-API bound when the set was
+	// built, and keys, like sets, are never forgotten, so it still is
+	key := apiDepEntryKey{api: e.api, key: e.key, host: e.host, client: e.client}
+	if cached, known := a.hosts[key]; known && cached.builtFor(cluster, instance, local) {
+		a.mu.Unlock()
+		addInt64(a.ctx, a.entries, 1, cached.set)
+		return
+	}
+	matchKey := a.boundedKeyLocked([4]string{"entry", e.api, e.host}, e.key)
+	key.key = matchKey
 	cached, known := a.hosts[key]
 	if !known && len(a.hosts) >= apiDepMaxEntryKeys {
 		a.mu.Unlock()
@@ -1103,7 +1192,7 @@ func (a *apiDepTracker) recordEntry(e *apiDepEntry, cluster string, local apiDep
 		a.hosts[key] = cached
 	}
 	a.mu.Unlock()
-	a.entries.Add(a.ctx, 1, instrument.WithAttributeSet(cached.set))
+	addInt64(a.ctx, a.entries, 1, cached.set)
 }
 
 // apiDepSet is a counter's label set with the tracker context it was built
@@ -1116,7 +1205,8 @@ type apiDepSet struct {
 }
 
 func newAPIDepSet(attrs []attribute.KeyValue, cluster, instance string, local apiDepPlace) apiDepSet {
-	return apiDepSet{set: attribute.NewSet(attrs...), cluster: cluster, instance: instance, local: local}
+	set := attribute.NewSet(attrs...)
+	return apiDepSet{set: set, cluster: cluster, instance: instance, local: local}
 }
 
 func (s *apiDepSet) builtFor(cluster, instance string, local apiDepPlace) bool {
@@ -1194,16 +1284,25 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDep
 	case r.call.parented:
 		parented = "w3c"
 	}
-	a.mu.Lock()
-	dstKey := a.boundedKeyLocked([4]string{"call", r.entry.api, r.entry.host, r.call.dstAPI}, r.call.dstKey)
-	key := [4]string{r.entry.api, r.entry.host, r.call.dstAPI, dstKey}
 	labels := apiDepPairLabels{
 		entryAPI: r.entry.api, entryHost: r.entry.host,
-		dstAPI: r.call.dstAPI, dstKey: dstKey, serverAddr: r.call.serverAddr,
+		dstAPI: r.call.dstAPI, dstKey: r.call.dstKey, serverAddr: r.call.serverAddr,
 		parented: parented, join: r.join,
 		serverWorkload: r.call.server.workload, serverZone: r.call.server.zone,
 	}
+	a.mu.Lock()
 	instance := a.instance
+	// a label set stored under the call's own match key holds that key: it
+	// was within the per-API bound, and its pair counted, when the set was
+	// built, and keys, pairs and sets are never forgotten
+	if cached, built := a.pairSet[labels]; built && cached.builtFor(cluster, instance, local) {
+		a.mu.Unlock()
+		addInt64(a.ctx, a.counter, 1, cached.set)
+		return
+	}
+	dstKey := a.boundedKeyLocked([4]string{"call", r.entry.api, r.entry.host, r.call.dstAPI}, r.call.dstKey)
+	key := [4]string{r.entry.api, r.entry.host, r.call.dstAPI, dstKey}
+	labels.dstKey = dstKey
 	if _, known := a.pairs[key]; !known {
 		if len(a.pairs) >= apiDepMaxPairs {
 			a.mu.Unlock()
@@ -1236,5 +1335,5 @@ func (a *apiDepTracker) recordPair(r *apiDepRecord, cluster string, local apiDep
 		}
 	}
 	a.mu.Unlock()
-	a.counter.Add(a.ctx, 1, instrument.WithAttributeSet(cached.set))
+	addInt64(a.ctx, a.counter, 1, cached.set)
 }

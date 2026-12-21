@@ -93,6 +93,24 @@ func (ex *ExpiryMap[T]) GetOrCreateKey(key []byte, instancer func() T) T {
 	return instance
 }
 
+// GetKey returns the entry stored for a key encoded as GetOrCreateKey takes it,
+// updating its last access time as GetOrCreateKey does for an entry it finds.
+// It stores nothing and allocates nothing.
+func (ex *ExpiryMap[T]) GetKey(key []byte) (T, bool) {
+	ex.mt.RLock()
+	e, ok := ex.entries[string(key)]
+	ex.mt.RUnlock()
+	if !ok {
+		var zero T
+		return zero, false
+	}
+	now := ex.clock()
+	ex.mt.Lock()
+	e.lastAccess = now
+	ex.mt.Unlock()
+	return e.val, true
+}
+
 // Delete removes and returns the entry for the label values.
 func (ex *ExpiryMap[T]) Delete(lbls []string) (T, bool) {
 	ex.mt.Lock()

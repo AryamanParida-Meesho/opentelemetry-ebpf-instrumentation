@@ -143,6 +143,15 @@ func newAPIDepPlacer(store *kube.Store) *apiDepPlacer {
 
 // isIPAddress says whether a server address is an IP rather than a host name.
 func isIPAddress(addr string) bool {
+	// An address without a colon is IPv4: digits and dots only. A host name
+	// is told apart here, without the error ParseAddr would build for it.
+	if strings.IndexByte(addr, ':') < 0 {
+		for i := 0; i < len(addr); i++ {
+			if c := addr[i]; c != '.' && (c < '0' || c > '9') {
+				return false
+			}
+		}
+	}
 	_, err := netip.ParseAddr(addr)
 	return err == nil
 }

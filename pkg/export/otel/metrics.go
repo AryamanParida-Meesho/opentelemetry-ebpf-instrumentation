@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -85,6 +86,10 @@ type MetricsReporter struct {
 	targetMetrics    map[svc.UID]*TargetMetrics
 	attrGetters      attributes.NamedGetters[*request.Span, attribute.KeyValue]
 	spanExtraAttrs   []attr.Name
+	// exemplarsForEverySpan: the exemplar filter keeps exemplars of spans that
+	// are not sampled too (always_on), so every recorded span carries its
+	// trace context. Otherwise only sampled spans can give an exemplar.
+	exemplarsForEverySpan bool
 	// spanExtraAttrsBuf holds a span's extra attributes while it is recorded.
 	// Spans are recorded one at a time, from the reporter's loop, and the
 	// expirers copy what they keep, so one buffer serves every span.
@@ -271,6 +276,7 @@ func newMetricsReporter(
 		log:                 mlog(),
 		attrGetters:         request.SpanOTELGetters(unresolved),
 	}
+	mr.exemplarsForEverySpan = exemplarFilterKeepsUnsampled(cfg)
 
 	mr.spanExtraAttrs = []attr.Name{}
 	for _, label := range cfg.ExtraSpanResourceLabels {
@@ -1205,10 +1211,17 @@ func otelSpanMetricsAccepted(span *request.Span) bool {
 
 //nolint:cyclop
 func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
-	t := span.Timings()
-	duration := t.End.Sub(t.RequestStart).Seconds()
+	// End and RequestStart are monotonic nanoseconds: their difference is the
+	// duration Timings() gives, without reading the clocks.
+	duration := time.Duration(span.End - span.RequestStart).Seconds()
 
-	ctx := trace.ContextWithSpanContext(r.ctx, trace.SpanContext{}.WithTraceID(span.TraceID).WithSpanID(span.SpanID).WithTraceFlags(trace.TraceFlags(span.TraceFlags)))
+	// The span's trace context only reaches a measurement through an exemplar.
+	// The trace_based filter keeps exemplars of sampled spans alone, so an
+	// unsampled span is recorded with the reporter's context as it stands.
+	ctx := r.ctx
+	if mr.exemplarsForEverySpan || trace.TraceFlags(span.TraceFlags).IsSampled() {
+		ctx = trace.ContextWithSpanContext(r.ctx, trace.SpanContext{}.WithTraceID(span.TraceID).WithSpanID(span.SpanID).WithTraceFlags(trace.TraceFlags(span.TraceFlags)))
+	}
 
 	// A record finished without its response ends when something other than the response
 	// ended it, so its duration and response size describe more than the request they
@@ -1233,7 +1246,7 @@ func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
 					mcpServerOperationDuration, attrs := r.mcpServerOperationDuration.ForRecord(span)
 					mcpServerOperationDuration.Record(ctx, duration, instrument.WithAttributeSet(attrs))
 				}
-				r.recordMCPSession(span, t)
+				r.recordMCPSession(span, span.Timings())
 			} else if mr.is.HTTPEnabled() {
 				if measured {
 					httpDuration, attrs := r.httpDuration.ForRecord(span)
@@ -1301,7 +1314,7 @@ func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
 					mcpClientOperationDuration, attrs := r.mcpClientOperationDuration.ForRecord(span)
 					mcpClientOperationDuration.Record(ctx, duration, instrument.WithAttributeSet(attrs))
 				}
-				r.recordMCPSession(span, t)
+				r.recordMCPSession(span, span.Timings())
 			} else if mr.is.GenAIEnabled() && request.IsGenAISubtype(span.SubType) {
 				if measured {
 					genAIClientDuration, attrs := r.genAIClientDuration.ForRecord(span)
@@ -1520,7 +1533,7 @@ func (r *Metrics) record(span *request.Span, mr *MetricsReporter) {
 			}
 
 			smct, attrs := r.spanMetricsCallsTotal.ForRecord(span, extraAttrs...)
-			smct.Add(ctx, 1, instrument.WithAttributeSet(attrs))
+			addInt64(ctx, smct, 1, attrs)
 		}
 
 		if span.Service.Features.SpanSizes() {
@@ -1775,6 +1788,22 @@ func cleanupFloatCounterMetrics(ctx context.Context, m *Expirer[*request.Span, i
 	}
 }
 
+// int64SetAdder is a counter that takes a measurement's attribute set itself.
+type int64SetAdder interface {
+	AddSet(ctx context.Context, incr int64, set attribute.Set)
+}
+
+// addInt64 adds incr to the counter's series for set, as
+// c.Add(ctx, incr, instrument.WithAttributeSet(set)) does, without building
+// the option when the counter takes the set itself.
+func addInt64(ctx context.Context, c instrument.Int64Counter, incr int64, set attribute.Set) {
+	if a, ok := c.(int64SetAdder); ok {
+		a.AddSet(ctx, incr, set)
+		return
+	}
+	c.Add(ctx, incr, instrument.WithAttributeSet(set))
+}
+
 func (r *Metrics) recordMCPSession(span *request.Span, t request.Timings) {
 	if r.mcpSessions == nil {
 		return
@@ -1849,4 +1878,14 @@ func (r *Metrics) cleanupAllMetricsInstances() {
 	cleanupMetrics(r.ctx, r.genAIOutputTokenUsage)
 	cleanupMetrics(r.ctx, r.mcpClientOperationDuration)
 	cleanupMetrics(r.ctx, r.mcpServerOperationDuration)
+}
+
+// exemplarFilterKeepsUnsampled says whether the configured exemplar filter, or
+// the OTEL_METRICS_EXEMPLAR_FILTER variable when none is configured, is
+// always_on: the one filter that keeps exemplars of spans that are not sampled.
+func exemplarFilterKeepsUnsampled(cfg *otelcfg.MetricsConfig) bool {
+	if cfg != nil && cfg.GetExemplarFilter() != nil {
+		return cfg.ExemplarFilter == "always_on"
+	}
+	return os.Getenv("OTEL_METRICS_EXEMPLAR_FILTER") == "always_on"
 }

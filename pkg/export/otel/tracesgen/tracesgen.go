@@ -189,7 +189,7 @@ func GroupSpansWithOptions(ctx context.Context, spans []request.Span, traceAttrs
 		var responseErrorSelected bool
 		attributeFree := ignoresSpanAttributes(spanSampler)
 		params := trace.SamplingParameters{
-			ParentContext: samplingParentContext(ctx, span),
+			ParentContext: samplingParentContext(ctx, span, readsOnlyParentFlags(spanSampler)),
 			TraceID:       span.TraceID,
 			Kind:          spanKind(span),
 		}
@@ -233,6 +233,14 @@ func GroupSpansWithOptions(ctx context.Context, spans []request.Span, traceAttrs
 	return spanGroups
 }
 
+// readsOnlyParentFlags says whether a sampler reads of the parent span context
+// only whether it is valid and remote, its flags and its trace state, as the
+// samplers built from the sampler configuration do.
+func readsOnlyParentFlags(s trace.Sampler) bool {
+	reader, ok := s.(interface{ ReadsOnlyParentFlags() bool })
+	return ok && reader.ReadsOnlyParentFlags()
+}
+
 // ignoresSpanAttributes says whether a sampler decides without the span's name and
 // attributes, as the samplers built from the sampler configuration do.
 func ignoresSpanAttributes(s trace.Sampler) bool {
@@ -243,7 +251,12 @@ func ignoresSpanAttributes(s trace.Sampler) bool {
 // samplingParentContext gives parent-based samplers the parent's decision. eBPF
 // samples each span with its process's sampler, and under a parent-based one a
 // span keeps its parent's flags, so the span's own flags stand for the parent's.
-func samplingParentContext(ctx context.Context, span *request.Span) context.Context {
+//
+// A sampler that reads only the parent's flags gets a shared context holding a
+// remote parent with the span's flags and no trace state, valid when the span's
+// trace ID is, as the one built here holds, so it decides the same without a
+// context built for every span.
+func samplingParentContext(ctx context.Context, span *request.Span, flagsOnly bool) context.Context {
 	parentSpanID := span.ParentSpanID
 	if !parentSpanID.IsValid() && span.ParentConditional {
 		parentSpanID = span.SpanID
@@ -251,6 +264,12 @@ func samplingParentContext(ctx context.Context, span *request.Span) context.Cont
 
 	if !parentSpanID.IsValid() {
 		return ctx
+	}
+	if flagsOnly {
+		if !span.TraceID.IsValid() {
+			return parentWithoutTrace
+		}
+		return parentFlagContexts[span.TraceFlags]
 	}
 
 	return trace2.ContextWithSpanContext(ctx, trace2.NewSpanContext(trace2.SpanContextConfig{
@@ -260,6 +279,25 @@ func samplingParentContext(ctx context.Context, span *request.Span) context.Cont
 		Remote:     true,
 	}))
 }
+
+// parentWithoutTrace holds a parent span context that is not valid for want of
+// a trace ID: samplers read nothing else of such a parent.
+var parentWithoutTrace = trace2.ContextWithSpanContext(context.Background(),
+	trace2.NewSpanContext(trace2.SpanContextConfig{SpanID: trace2.SpanID{0: 1}, Remote: true}))
+
+// parentFlagContexts holds, for each trace flags value, a context with a valid
+// remote parent of those flags and no trace state.
+var parentFlagContexts = func() (ctxs [256]context.Context) {
+	for flags := range ctxs {
+		ctxs[flags] = trace2.ContextWithSpanContext(context.Background(), trace2.NewSpanContext(trace2.SpanContextConfig{
+			TraceID:    trace2.TraceID{0: 1},
+			SpanID:     trace2.SpanID{0: 1},
+			TraceFlags: trace2.TraceFlags(flags),
+			Remote:     true,
+		}))
+	}
+	return ctxs
+}()
 
 // GenerateTracesWithAttributes must remain public for collectors embedding OBI
 func GenerateTracesWithAttributes(

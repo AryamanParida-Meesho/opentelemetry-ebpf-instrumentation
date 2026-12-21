@@ -84,6 +84,7 @@ func newTestTracker() (*apiDepTracker, *fakeCounter, *fakeCounter) {
 	c, o := &fakeCounter{}, &fakeCounter{}
 	tr := newAPIDepTracker(context.Background(), c, o, &fakeCounter{}, nil)
 	tr.now = func() time.Time { return testClock }
+	tr.stamp = tr.now
 	return tr, c, o
 }
 
@@ -717,4 +718,44 @@ func TestAPIDep_MatchKeysPerAPIAreBounded(t *testing.T) {
 	assert.Equal(t, 10, dstKeys[""])
 	assert.Len(t, entryKeys, apiDepMaxKeysPerAPI+1)
 	assert.Equal(t, 10, entryKeys[""])
+}
+
+// Calls and entries seen again are counted under the labels they were counted
+// under the first time, within the per-API key bound and past it.
+func TestAPIDep_RepeatedMatchKeysKeepTheirLabels(t *testing.T) {
+	tr, c, _ := newTestTracker()
+	entries := &fakeCounter{}
+	tr.entries = entries
+
+	const keys = apiDepMaxKeysPerAPI + 10
+	const rounds = 3
+	n := 0
+	for range rounds {
+		for i := range keys {
+			id := tidN(5000 + n)
+			n++
+			path := fmt.Sprintf("/catalog.Products/Get%c%c", 'A'+i/26, 'a'+i%26)
+			call := clientSpan(id, "/catalog", "catalog.example", true)
+			call.Path = path
+			entry := serverSpan(id, "/catalog")
+			entry.Path = path
+			tr.Span(call)
+			tr.Span(entry)
+		}
+	}
+
+	require.Len(t, c.adds, keys*rounds, "every call is counted")
+	require.Len(t, entries.adds, keys*rounds, "every entry is counted")
+	for i, a := range c.adds {
+		assert.Equal(t, c.adds[i%keys], a, "call %d keeps the labels of its first round", i)
+	}
+	for i, a := range entries.adds {
+		assert.Equal(t, entries.adds[i%keys], a, "entry %d keeps the labels of its first round", i)
+	}
+	dstKeys := map[string]int{}
+	for _, a := range c.adds {
+		dstKeys[a["dst_key"]]++
+	}
+	assert.Len(t, dstKeys, apiDepMaxKeysPerAPI+1)
+	assert.Equal(t, 10*rounds, dstKeys[""])
 }
