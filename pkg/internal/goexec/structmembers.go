@@ -883,7 +883,7 @@ func (in *inspection) structMemberOffsets() (FieldOffsets, error) {
 	log().Debug("Can't read all offsets from DWARF info. Checking in prefetched database")
 
 	// if it is not possible, query from prefetched offsets
-	return structMemberPreFetchedOffsets(elfFile, offs)
+	return prefetchedOffsetsFor(elfFile, offs, in)
 }
 
 func offsetsForLibVersions(fieldOffsets FieldOffsets, libVersions map[string]string, log *slog.Logger) FieldOffsets {
@@ -1026,6 +1026,15 @@ func cleanLibVersion(version string, found bool, lib string, log *slog.Logger) s
 }
 
 func structMemberPreFetchedOffsets(elfFile *elf.File, fieldOffsets FieldOffsets) (FieldOffsets, error) {
+	return prefetchedOffsetsFor(elfFile, fieldOffsets, nil)
+}
+
+// prefetchedOffsetsFor looks the offsets up in the prefetched database by library version.
+// For an executable that recorded no module list (rules_go builds), and when in is given,
+// it takes grpc-go's version from the binary's user-agent text, the x/net HTTP/2 layout
+// switch and any field still unknown from the runtime type descriptors, and checks every
+// database offset against those descriptors.
+func prefetchedOffsetsFor(elfFile *elf.File, fieldOffsets FieldOffsets, in *inspection) (FieldOffsets, error) {
 	log := log().With("function", "structMemberPreFetchedOffsets")
 	offs, err := offsets.Read(bytes.NewBufferString(prefetchedOffsets))
 	if err != nil {
@@ -1035,7 +1044,22 @@ func structMemberPreFetchedOffsets(elfFile *elf.File, fieldOffsets FieldOffsets)
 	if err != nil {
 		return nil, fmt.Errorf("searching for library versions: %w", err)
 	}
+	var layouts runtimeStructs
+	if in != nil && len(libVersions.versions) == 1 {
+		// "go" is the only version known: the build recorded no module list
+		in.noModuleList = true
+		if v := embeddedGRPCVersion(elfFile); v != "" {
+			libVersions.versions[grpcModule] = v
+			log.Debug("grpc-go version read from its user-agent text", "version", v)
+		}
+		layouts, err = in.runtimeStructLayouts(wantedRuntimeStructs())
+		if err != nil {
+			log.Debug("can't read struct layouts from the runtime type descriptors", "error", err)
+			layouts = nil
+		}
+	}
 	fieldOffsets = offsetsForLibVersions(fieldOffsets, libVersions.versions, log)
+	setLayoutVersionSwitches(fieldOffsets, libVersions.versions, layouts)
 	setGoAutoSDKActivationSupport(fieldOffsets, libVersions, elfFile)
 	// after putting the offsets.json in a Go structure, we search all the
 	// structMembers elements on it, to get the annotated offsets
@@ -1060,6 +1084,9 @@ func structMemberPreFetchedOffsets(elfFile *elf.File, fieldOffsets FieldOffsets)
 			log.Debug("found offset", "fieldName", fieldName, "constantOffset", constantName, "offset", offset)
 			fieldOffsets[constantName] = offset
 		}
+	}
+	if layouts != nil {
+		applyRuntimeLayouts(fieldOffsets, layouts, log)
 	}
 	version, ok := libVersions.versions["go"]
 	resolveNestedStructPreFetchedOffsets(

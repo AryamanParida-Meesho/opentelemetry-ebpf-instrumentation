@@ -25,6 +25,9 @@ type inspection struct {
 	dwarf      func() dwarfFacts
 	runtimeABI func() (goabi.ABI, error)
 	moduledata func() (runtimeModuledata, error)
+	// noModuleList is set when the executable recorded no module list, so its library
+	// offsets came from its user-agent text and runtime type descriptors.
+	noModuleList bool
 }
 
 // dwarfFacts holds what the runtime ABI and struct member lookups read from

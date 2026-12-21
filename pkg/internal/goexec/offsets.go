@@ -125,6 +125,11 @@ func inspectOffsets(execElf *exec.FileInfo, in *inspection, funcs []string) (*Of
 	if err != nil {
 		return nil, fmt.Errorf("checking struct members in file %s: %w", execElf.ProExeLinkPath(), err)
 	}
+	if in.noModuleList {
+		if err := checkNoModuleListOffsets(found, structFieldOffsets, in.elf.Machine); err != nil {
+			return nil, fmt.Errorf("checking struct members in file %s: %w", execElf.ProExeLinkPath(), err)
+		}
+	}
 
 	itypes, err := in.findInterfaceImpls()
 	if err != nil {
