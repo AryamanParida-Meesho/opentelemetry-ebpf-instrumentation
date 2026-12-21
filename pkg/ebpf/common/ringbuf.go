@@ -486,6 +486,7 @@ func (rbf *ringBufForwarder[T]) parserLoop(
 
 		// Parse outside the lock, return each slot to the pool immediately.
 		for _, i := range pending {
+			countEventType(records[i].RawSample)
 			item, ignore, err := rbf.parse(ctx, &records[i])
 			freeIdx <- i
 			if err != nil {
