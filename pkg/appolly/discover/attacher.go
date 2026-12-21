@@ -353,7 +353,15 @@ func (ta *traceAttacher) getTracer(ctx context.Context, ie *ebpf.Instrumentable)
 			}
 		} else {
 			if ta.reusableGoTracer != nil {
-				return ta.reuseTracer(ctx, ta.reusableGoTracer, ie)
+				if !ta.reuseTracer(ctx, ta.reusableGoTracer, ie) {
+					return false
+				}
+				// under kprobe spans every Go program the shared Go tracer takes on is also traced by the
+				// kernel probes, as the first one is: the Go uprobes only carry the trace id
+				if goKprobeSpans {
+					ta.alsoKprobes(ctx, ie)
+				}
+				return true
 			}
 			tracerType = ebpf.Go
 			programs = ta.withCommonTracersGroup(newGoTracersGroup(
