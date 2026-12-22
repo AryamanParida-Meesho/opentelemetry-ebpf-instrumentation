@@ -30,6 +30,8 @@ type inspection struct {
 	noModuleList bool
 	// mCurg is the offset of curg in runtime.m, 0 when the executable's code does not show it.
 	mCurg uint64
+	// goroutineFuncs are the functions the executable starts goroutines with.
+	goroutineFuncs []GoroutineFunc
 }
 
 // dwarfFacts holds what the runtime ABI and struct member lookups read from

@@ -137,6 +137,7 @@ func (in *inspection) instrumentationPoints(funcNames []string) (map[string][]Fu
 			addCallSiteReturns(scan, allOffsets, wanted, ilog)
 		}
 		in.addDirectCalls(scan, allOffsets)
+		in.goroutineFuncs = scan.goroutineFuncs(elfF)
 	}
 
 	return allOffsets, nil

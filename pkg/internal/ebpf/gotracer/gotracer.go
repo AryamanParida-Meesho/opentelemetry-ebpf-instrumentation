@@ -313,6 +313,7 @@ type Tracer struct {
 	tracesSampler                     *services.SamplerConfig
 	metrics                           imetrics.Reporter
 	bpfObjects                        BpfObjects
+	goroutineFuncs                    goroutineFuncs
 	closers                           []io.Closer
 	disabledRouteHarvesting           bool
 	supportsBPFLoop                   bool
@@ -787,6 +788,7 @@ func (p *Tracer) RegisterOffsets(fileInfo *exec.FileInfo, offsets *goexec.Offset
 
 	ino := fileInfo.Ino()
 	identity := goOffsetsMapKey(fileInfo)
+	offTable.Table[goexec.GoroutineFuncsID] = p.goroutineFuncs.add(p.bpfObjects.GoGoroutineFuncs, identity, offsets.GoroutineFuncs)
 	if err := p.bpfObjects.GoOffsetsMap.Put(identity, offTable); err != nil {
 		p.log.Error("setting Go offsets map failed",
 			"pid", fileInfo.Pid(),
@@ -1240,6 +1242,7 @@ func (p *Tracer) UnregisterProcessScopedGoProbes(dev, ino uint64) {
 	}
 
 	p.unregisterExceptionProbes(executableIdentity{Dev: dev, Ino: ino})
+	p.goroutineFuncs.remove(p.bpfObjects.GoGoroutineFuncs, executableIdentity{Dev: dev, Ino: ino})
 
 	p.goAutoSDKTargetsMu.Lock()
 	defer p.goAutoSDKTargetsMu.Unlock()

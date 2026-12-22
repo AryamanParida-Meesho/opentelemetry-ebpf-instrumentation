@@ -63,7 +63,13 @@ typedef struct goroutine_metadata_t {
     // goroutines in between may exit, and their addresses be reused, long before this one makes a call.
     u64 request;
     u64 request_born;
+    // That request's trace context, for the calls made after it was answered. Empty for a goroutine that may work for
+    // others too.
+    tp_info_t request_tp;
 } goroutine_metadata;
+
+// How long after a request started the work it left running still counts as its own.
+enum { k_go_work_after_reply_ns = 10ULL * 1000 * 1000 * 1000 };
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -173,10 +179,15 @@ static __always_inline void go_addr_key_from_id(go_addr_key_t *current, void *ad
 }
 
 // A new goroutine works for the request its creator serves or, failing that, works for.
-static __always_inline void inherit_request(goroutine_metadata *metadata) {
-    if (bpf_map_lookup_elem(&go_trace_map, &metadata->parent)) {
+// one_job tells that the goroutine was started for one piece of work, which stays its request's once that is answered
+static __always_inline void inherit_request(goroutine_metadata *metadata, bool one_job) {
+    const tp_info_t *serving = bpf_map_lookup_elem(&go_trace_map, &metadata->parent);
+    if (serving) {
         metadata->request = metadata->parent.addr;
         metadata->request_born = metadata->timestamp;
+        if (one_job) {
+            metadata->request_tp = *serving;
+        }
         return;
     }
 
@@ -184,6 +195,9 @@ static __always_inline void inherit_request(goroutine_metadata *metadata) {
     if (creator) {
         metadata->request = creator->request;
         metadata->request_born = creator->request_born;
+        if (one_job) {
+            metadata->request_tp = creator->request_tp;
+        }
     }
 }
 
@@ -201,7 +215,8 @@ static __always_inline u64 goroutine_on_thread(u64 g0, u64 curg_pos) {
     if (bpf_probe_read_user(&m, sizeof(m), (void *)(g0 + k_g_m_off)) || !m) {
         return 0;
     }
-    if (bpf_probe_read_user(&m_g0, sizeof(m_g0), (void *)m) || m_g0 != g0) { // m.g0 is its first field
+    if (bpf_probe_read_user(&m_g0, sizeof(m_g0), (void *)m) ||
+        m_g0 != g0) { // m.g0 is its first field
         return 0;
     }
     if (bpf_probe_read_user(&curg, sizeof(curg), (void *)(m + curg_pos)) || !curg || curg == g0) {
@@ -366,6 +381,26 @@ static __always_inline void server_trace_parent(void *goroutine_addr,
     }
 }
 
+// The trace context of the request that current works for: the request being served or, once it was answered,
+// the one its goroutine was started for. now bounds how long work left running still counts as the request's.
+static __always_inline tp_info_t *request_trace_of_goroutine(go_addr_key_t *current, u64 now) {
+    const u64 serving = find_parent_goroutine(current);
+    if (serving) {
+        const go_addr_key_t request = {.addr = serving, .pid = current->pid};
+        return bpf_map_lookup_elem(&go_trace_map, &request);
+    }
+
+    goroutine_metadata *metadata = bpf_map_lookup_elem(&ongoing_goroutines, current);
+    if (!metadata || !metadata->request || !valid_trace(metadata->request_tp.trace_id)) {
+        return 0;
+    }
+    if (now - metadata->request_tp.ts > k_go_work_after_reply_ns) {
+        return 0;
+    }
+
+    return &metadata->request_tp;
+}
+
 static __always_inline tp_info_t *tp_info_from_parent_go(go_addr_key_t *g_key, u64 *parent_found) {
     tp_info_t *tp = 0;
 
@@ -411,7 +446,7 @@ static __always_inline u8 client_trace_parent(void *goroutine_addr, tp_info_t *t
     }
 
     if (!found_trace_id) {
-        tp_info_t *tp = tp_info_from_parent_go(&g_key, 0);
+        tp_info_t *tp = request_trace_of_goroutine(&g_key, tp_i->ts);
 
         if (tp) {
             if (should_be_in_same_transaction(tp, tp_i)) {

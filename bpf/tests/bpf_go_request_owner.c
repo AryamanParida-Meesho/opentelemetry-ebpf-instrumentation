@@ -92,23 +92,35 @@ static void reset(void) {
 
 static void serve(u64 goroutine) {
     requests[goroutine].ts = ++now;
+    requests[goroutine].trace_id[0] = (unsigned char)now;
 }
 
 // what the newproc1 return probe does: creator starts goroutine, whose address may have been used before
-static void start(u64 creator, u64 goroutine) {
+static void start_as(u64 creator, u64 goroutine, bool one_job) {
     goroutine_metadata metadata = {
         .timestamp = ++now,
         .parent = {.addr = creator, .pid = k_pid},
     };
-    inherit_request(&metadata);
+    inherit_request(&metadata, one_job);
     goroutines[goroutine] = metadata;
     known[goroutine] = true;
     requests[goroutine].ts = 0;
 }
 
+static void start(u64 creator, u64 goroutine) {
+    start_as(creator, goroutine, true);
+}
+
 static u64 owner(u64 goroutine) {
     go_addr_key_t key = {.addr = goroutine, .pid = k_pid};
     return find_parent_goroutine(&key);
+}
+
+// the first byte of the trace a call made by goroutine joins, 0: none
+static u8 trace_at(u64 goroutine, u64 at) {
+    go_addr_key_t key = {.addr = goroutine, .pid = k_pid};
+    const tp_info_t *tp = request_trace_of_goroutine(&key, at);
+    return tp ? tp->trace_id[0] : 0;
 }
 
 static void nested_at_any_depth(void) {
@@ -166,8 +178,40 @@ static void request_has_ended(void) {
     serve(1);
     start(1, 10);
     start(10, 11);
-    requests[1].ts = 0; // the serving goroutine exited
-    expect(owner(11) == 0, true, "work outliving its request joins none");
+    const u64 started = requests[1].ts;
+    const u8 trace = requests[1].trace_id[0];
+    expect(trace_at(11, now) == trace, true, "work joins its request while it is served");
+    requests[1].ts = 0; // answered: the serving goroutine is done
+    expect(owner(11) == 0, true, "no goroutine serves the request any more");
+    expect(trace_at(10, now) == trace,
+           true,
+           "work left running still joins the request that started it");
+    expect(trace_at(11, now) == trace, true, "and so does the work that work started");
+    start(11, 12);
+    expect(trace_at(12, now) == trace, true, "also when it is started after the answer");
+
+    serve(1); // the same goroutine serves the connection's next request
+    expect(trace_at(10, now) == trace,
+           true,
+           "work left running keeps its own request, not the next one");
+    expect(trace_at(1, now) == requests[1].trace_id[0], true, "the next request has its own trace");
+
+    expect(trace_at(10, started + k_go_work_after_reply_ns) == trace, true, "up to the limit");
+    expect(trace_at(10, started + k_go_work_after_reply_ns + 1) == 0, true, "and not past it");
+    start(40, 41);
+    expect(trace_at(41, now) == 0, true, "work no request started joins none");
+
+    // a pool's worker, started by the request that found no idle one
+    serve(2);
+    start_as(2, 20, false);
+    start(20, 21);
+    expect(
+        trace_at(20, now) == requests[2].trace_id[0], true, "a worker's first job, while served");
+    requests[2].ts = 0;
+    start(20, 22);
+    expect(trace_at(20, now) == 0, true, "its next jobs may be any request's");
+    expect(trace_at(21, now) == 0, true, "and so may what it started for them");
+    expect(trace_at(22, now) == 0, true, "then or later");
 }
 
 // A thread as the scheduler sees it: m.g0 and g.m point at each other, m.curg is the goroutine it runs.
@@ -179,12 +223,16 @@ static void goroutine_of_a_thread(void) {
     m[k_curg_pos / 8 + 1] = (u64)other;
     g0[k_g_m_off / 8] = g[k_g_m_off / 8] = (u64)m;
 
-    expect(goroutine_on_thread((u64)g0, k_curg_pos) == (u64)g, true, "the goroutine the thread runs");
+    expect(
+        goroutine_on_thread((u64)g0, k_curg_pos) == (u64)g, true, "the goroutine the thread runs");
     expect(goroutine_on_thread((u64)g0, 0) == 0, true, "none without the offset of curg");
-    expect(goroutine_on_thread((u64)g0, k_curg_pos + 8) == 0, true, "none at another field's offset");
+    expect(
+        goroutine_on_thread((u64)g0, k_curg_pos + 8) == 0, true, "none at another field's offset");
     expect(goroutine_on_thread((u64)g, k_curg_pos) == 0, true, "none off the scheduler stack");
     m[k_curg_pos / 8] = 0;
-    expect(goroutine_on_thread((u64)g0, k_curg_pos) == 0, true, "none when the thread runs no goroutine");
+    expect(goroutine_on_thread((u64)g0, k_curg_pos) == 0,
+           true,
+           "none when the thread runs no goroutine");
 }
 
 int main(void) {

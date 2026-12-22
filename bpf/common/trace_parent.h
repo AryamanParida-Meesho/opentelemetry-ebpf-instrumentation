@@ -19,6 +19,7 @@
 #include <gotracer/go_common.h>
 
 #include <maps/clone_map.h>
+#include <maps/go_client_calls.h>
 #include <maps/go_kernel_server_tp.h>
 #include <maps/cp_support_connect_info.h>
 #include <maps/fd_map.h>
@@ -360,35 +361,29 @@ static __always_inline tp_info_pid_t *find_go_parent_trace(const lw_thread_t lw_
     go_addr_key_t g_key = {};
     go_addr_key_from_id_and_pid(&g_key, (void *)lw_thread, pid);
 
-    u64 parent_id = find_parent_goroutine(&g_key);
-    if (parent_id) {
-        go_addr_key_t p_key = {};
-        go_addr_key_from_id_and_pid(&p_key, (void *)parent_id, pid);
-
-        tp_info_t *p_inv = bpf_map_lookup_elem(&go_trace_map, &p_key);
-        if (p_inv) {
-            // Using backup scratch memory to avoid upstream users of the
-            // trace parent info to use tp_info_mem and get the same pointer.
-            // Typically this is not a problem because for other languages we
-            // pull map info, but Go tracer doesn't store the full tp_info_pid_t,
-            // only the pidless tp_info_t.
-            tp_info_pid_t *tp_p = (tp_info_pid_t *)tp_info_backup_mem();
-            if (!tp_p) {
-                return NULL;
-            }
-
-            tp_p->tp = *p_inv;
-            tp_p->valid = 1;
-            tp_p->written = 0;
-            tp_p->pid = pid;
-            // if we found it in the go_trace_map, it's always a server request
-            tp_p->req_type = k_event_type_http_request;
-
-            return tp_p;
-        }
+    const tp_info_t *request_tp = request_trace_of_goroutine(&g_key, bpf_ktime_get_ns());
+    if (!request_tp) {
+        return NULL;
     }
 
-    return NULL;
+    // Using backup scratch memory to avoid upstream users of the
+    // trace parent info to use tp_info_mem and get the same pointer.
+    // Typically this is not a problem because for other languages we
+    // pull map info, but Go tracer doesn't store the full tp_info_pid_t,
+    // only the pidless tp_info_t.
+    tp_info_pid_t *tp_p = (tp_info_pid_t *)tp_info_backup_mem();
+    if (!tp_p) {
+        return NULL;
+    }
+
+    tp_p->tp = *request_tp;
+    tp_p->valid = 1;
+    tp_p->written = 0;
+    tp_p->pid = pid;
+    // a goroutine's request is always a server request
+    tp_p->req_type = k_event_type_http_request;
+
+    return tp_p;
 }
 
 static __always_inline tp_info_pid_t *find_parent_trace(const pid_connection_info_t *p_conn,
@@ -635,6 +630,17 @@ static __always_inline u8 find_trace_for_wire_client_request(const pid_connectio
     trace_key_from_pid_tid(&key);
     const u64 id = bpf_get_current_pid_tgid();
     tp_info_pid_t *parent = find_parent_trace(p_conn, id, lw_thread, &key, orig_dport, wire_tp);
+
+    if (!parent && g_go_kprobe_goroutines) {
+        // the request was answered before this call: the Go uprobes know it from the calling goroutine
+        const u64 span_id = *(u64 *)wire_tp->span_id;
+        const tp_info_t *call = bpf_map_lookup_elem(&go_client_calls, &span_id);
+        if (call && bpf_memcmp(call->trace_id, wire_tp->trace_id, TRACE_ID_SIZE_BYTES) == 0 &&
+            valid_span(call->parent_id)) {
+            __builtin_memcpy(wire_tp->parent_id, call->parent_id, sizeof(wire_tp->parent_id));
+            return k_parent_status_live;
+        }
+    }
 
     if (!parent) {
         return k_parent_status_none;

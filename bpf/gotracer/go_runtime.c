@@ -718,6 +718,84 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1, struct pt_regs *, ctx) {
     return 0;
 }
 
+enum {
+    // in runtime.g, unchanged since Go 1.17: the code address the goroutine starts at and its closure
+    k_g_sched_pc_pos = 64,
+    k_g_sched_ctxt_pos = 80,
+
+    // userspace reads what a function does from the executable (goexec.GoroutineFunc)
+    k_go_func_takes_jobs = 0x80,
+    k_go_func_given_slots = 6,
+    k_go_func_max_nested = 4,
+};
+
+typedef struct go_goroutine_func_key {
+    u64 entry;
+    u64 exe; // _goroutine_funcs_id
+} go_goroutine_func_key_t;
+
+// The functions goroutines are started with: k_go_func_takes_jobs for one that loops over jobs, otherwise a bit for
+// each word of its closure that holds a func value it calls.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, go_goroutine_func_key_t);
+    __type(value, u8);
+    __uint(max_entries, 65536);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+} go_goroutine_funcs SEC(".maps");
+
+// Reports whether new_goroutine was started for one piece of work: neither its function nor one that function is
+// given to run loops over jobs. False when that is not known.
+static __always_inline bool goroutine_has_one_job(const void *new_goroutine) {
+    go_goroutine_func_key_t key = {
+        .exe = go_offset_of(get_offsets_table(), (go_offset){.v = _goroutine_funcs_id}),
+    };
+    if (!key.exe ||
+        bpf_probe_read_user(&key.entry, sizeof(key.entry), new_goroutine + k_g_sched_pc_pos)) {
+        return false;
+    }
+
+    const u8 *start = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
+    if (!start || *start & k_go_func_takes_jobs) {
+        return false;
+    }
+    if (!*start) {
+        return true;
+    }
+
+    u64 closures[k_go_func_max_nested] = {};
+    if (bpf_probe_read_user(
+            &closures[0], sizeof(closures[0]), new_goroutine + k_g_sched_ctxt_pos)) {
+        return false;
+    }
+    u32 known = 1;
+    for (u32 i = 0; i < k_go_func_max_nested; i++) {
+        if (i >= known) {
+            return true;
+        }
+        u64 words[1 + k_go_func_given_slots] = {};
+        if (bpf_probe_read_user(words, sizeof(words), (const void *)closures[i])) {
+            return false;
+        }
+        key.entry = words[0];
+        const u8 *func = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
+        if (!func || *func & k_go_func_takes_jobs) {
+            return false;
+        }
+        for (u32 slot = 0; slot < k_go_func_given_slots; slot++) {
+            if (!(*func & (1 << slot))) {
+                continue;
+            }
+            if (known >= k_go_func_max_nested) {
+                return false;
+            }
+            closures[known & (k_go_func_max_nested - 1)] = words[1 + slot];
+            known++;
+        }
+    }
+    return known <= k_go_func_max_nested;
+}
+
 // Records that creator started new_goroutine, and which request that makes it work for.
 static __always_inline void on_goroutine_created(const u32 pid, u64 creator, void *new_goroutine) {
     const go_addr_key_t g_key = {.addr = (u64)new_goroutine, .pid = pid};
@@ -727,7 +805,7 @@ static __always_inline void on_goroutine_created(const u32 pid, u64 creator, voi
     };
 
     bpf_dbg_printk("goroutine_addr=%lx, parent_goroutine=%lx", new_goroutine, creator);
-    inherit_request(&metadata);
+    inherit_request(&metadata, goroutine_has_one_job(new_goroutine));
 
     if (bpf_map_update_elem(&ongoing_goroutines, &g_key, &metadata, BPF_ANY)) {
         bpf_dbg_printk("can't update active goroutine");

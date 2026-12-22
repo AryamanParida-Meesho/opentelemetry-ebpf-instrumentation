@@ -18,6 +18,8 @@ type Offsets struct {
 	Funcs  map[string][]FuncOffsets
 	Field  FieldOffsets
 	ITypes map[string]uint64
+	// GoroutineFuncs are the functions the executable starts goroutines with
+	GoroutineFuncs []GoroutineFunc
 }
 
 type FuncOffsets struct {
@@ -157,5 +159,7 @@ func inspectOffsets(execElf *exec.FileInfo, in *inspection, funcs []string) (*Of
 		Funcs:  found,
 		Field:  structFieldOffsets,
 		ITypes: itypes,
+
+		GoroutineFuncs: in.goroutineFuncs,
 	}, nil
 }

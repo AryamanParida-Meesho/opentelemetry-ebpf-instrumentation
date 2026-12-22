@@ -267,6 +267,8 @@ const (
 	TCPConnTypeAddress
 	// RuntimeMCurgPos is the offset of curg, the goroutine a thread runs, in runtime.m
 	RuntimeMCurgPos
+	// GoroutineFuncsID names the executable in the map of its goroutine functions, 0 when they are not known
+	GoroutineFuncsID
 	// GoProbesAttached is 1 once every probe of the executable is attached
 	GoProbesAttached
 )

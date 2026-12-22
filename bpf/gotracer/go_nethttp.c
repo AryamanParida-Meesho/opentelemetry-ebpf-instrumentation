@@ -53,6 +53,7 @@
 
 #include <logger/bpf_dbg.h>
 
+#include <maps/go_client_calls.h>
 #include <maps/go_ongoing_http.h>
 #include <maps/go_ongoing_http_client_requests.h>
 #include <maps/go_h2_owned_streams.h>
@@ -1219,7 +1220,7 @@ typedef struct write_subset_invocation {
     u64 io_writer_addr;
     u64 req_goaddr; // request (parent) goroutine, key into ongoing_client_connections
     tp_info_t tp;
-    s64 entry_n; // io.Writer write offset at entry (start of this header block)
+    s64 entry_n;         // io.Writer write offset at entry (start of this header block)
     bool before_headers; // the request line is still being written
     u8 _pad[7];
 } write_subset_invocation_t;
@@ -1475,6 +1476,11 @@ static __always_inline int on_writeSubset_returns(struct pt_regs *ctx,
         bpf_probe_write_user(dst, end, sizeof(end));
         len += header_len;
         bpf_probe_write_user((void *)(io_writer_addr + io_writer_n_pos), &len, sizeof(len));
+
+        if (g_go_kprobe_goroutines) {
+            const u64 span_id = *(u64 *)inv->tp.span_id;
+            bpf_map_update_elem(&go_client_calls, &span_id, &inv->tp, BPF_ANY);
+        }
 
         // For Go we support two types of HTTP context propagation for now.
         //   1. The one that this code does, which uses the locked down bpf_probe_write_user.

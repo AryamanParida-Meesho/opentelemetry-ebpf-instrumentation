@@ -185,6 +185,8 @@ typedef enum {
     _tcp_conn_type_addr,
     // curg, the goroutine a thread runs, in runtime.m
     _runtime_m_curg_pos,
+    // names the executable in go_goroutine_funcs, 0 when its functions are not known
+    _goroutine_funcs_id,
     // 1 once every probe of the executable is attached
     _go_probes_attached,
     _last_go_offset,
