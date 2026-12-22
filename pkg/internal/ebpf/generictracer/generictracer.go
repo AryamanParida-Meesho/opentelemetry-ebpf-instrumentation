@@ -294,7 +294,7 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 
 	m["g_bpf_debug"] = p.cfg.EBPF.BpfDebug
 	m["g_h2_whole_header_blocks"] = p.cfg.EBPF.HTTP2WholeHeaderBlocks
-	m["g_go_kprobe_goroutines"] = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
+	m["g_go_kprobe_goroutines"] = goKprobeSpans
 	// a fixed array in the kernel; the config validates the count
 	var skipLoopbackPorts [8]uint16
 	copy(skipLoopbackPorts[:], p.cfg.EBPF.SkipLoopbackPorts)
@@ -323,7 +323,38 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	return m
 }
 
-func (p *Tracer) RegisterOffsets(_ *exec.FileInfo, _ *goexec.Offsets) {}
+// goKprobeSpans (env OTEL_EBPF_GO_KPROBE_SPANS=true): the kernel probes make the spans of Go programs, and the
+// Go probes only tell which request a call belongs to.
+var goKprobeSpans = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
+
+type goOffsetsUpdater interface {
+	Update(key, value any, flags ebpf.MapUpdateFlags) error
+}
+
+// RegisterOffsets makes every Go program known to the kernel probes under kprobe spans, also one the Go tracer
+// does not support. The calls of a known Go program whose goroutine serves no known request have no parent,
+// while those of an unknown program go to the request its thread last saw.
+func (p *Tracer) RegisterOffsets(fileInfo *exec.FileInfo, _ *goexec.Offsets) {
+	if !goKprobeSpans || fileInfo.SDKLanguage() != svc.InstrumentableGolang || p.bpfObjects.GoOffsetsMap == nil {
+		return
+	}
+	if err := registerGoProgram(p.bpfObjects.GoOffsetsMap, fileInfo.Dev(), fileInfo.Ino()); err != nil {
+		p.log.Warn("can't register Go program", "pid", fileInfo.Pid(), "ino", fileInfo.Ino(), "error", err)
+	}
+}
+
+// registerGoProgram records a Go executable with every offset unknown, unless the Go tracer has recorded it.
+func registerGoProgram(offsets goOffsetsUpdater, dev, ino uint64) error {
+	table := BpfOffTableT{}
+	for i := range table.Table {
+		table.Table[i] = ^uint64(0)
+	}
+	key := BpfGoExecutableKeyT{Dev: ebpfcommon.KernelDeviceNumber(dev), Ino: ino}
+	if err := offsets.Update(key, table, ebpf.UpdateNoExist); err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
+		return err
+	}
+	return nil
+}
 
 func (p *Tracer) ProcessBinary(_ *exec.FileInfo) {}
 

@@ -7,6 +7,7 @@ package generictracer
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -605,4 +606,33 @@ func TestReclassifiedHTTP2Conn(t *testing.T) {
 	assert.Equal(t, event.ConnInfo.D_addr, key.Conn.D_addr)
 	assert.Equal(t, uint8(1), conn.Flags, "TLS stays, and the connection is not reported as new")
 	assert.Equal(t, uint64(9281)<<16|41906, conn.Id&math.MaxUint32, "an id is made as the kernel makes one, never 0")
+}
+
+type fakeGoOffsets map[BpfGoExecutableKeyT]BpfOffTableT
+
+func (f fakeGoOffsets) Update(key, value any, flags ebpf.MapUpdateFlags) error {
+	k := key.(BpfGoExecutableKeyT)
+	if _, found := f[k]; found && flags == ebpf.UpdateNoExist {
+		return fmt.Errorf("update: %w", ebpf.ErrKeyExist)
+	}
+	f[k] = value.(BpfOffTableT)
+	return nil
+}
+
+func TestRegisterGoProgram(t *testing.T) {
+	const dev, ino = 259<<8 | 1, 1175120
+	key := BpfGoExecutableKeyT{Dev: 259<<20 | 1, Ino: ino}
+
+	offsets := fakeGoOffsets{}
+	require.NoError(t, registerGoProgram(offsets, dev, ino))
+	require.Contains(t, offsets, key, "keyed by the kernel's device number")
+	for i, offset := range offsets[key].Table {
+		assert.Equal(t, ^uint64(0), offset, "offset %d is unknown, not 0", i)
+	}
+
+	supported := BpfOffTableT{}
+	supported.Table[3] = 24
+	offsets[key] = supported
+	require.NoError(t, registerGoProgram(offsets, dev, ino))
+	assert.Equal(t, supported, offsets[key], "the Go tracer's offsets stay")
 }

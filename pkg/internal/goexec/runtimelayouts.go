@@ -113,8 +113,10 @@ func setXNetLayoutSwitch(fieldOffsets FieldOffsets, layouts runtimeStructs) {
 
 // applyRuntimeLayouts fills the library field offsets still unknown from the runtime type
 // descriptors, and checks those already known against them. When a library's offsets
-// disagree with its descriptors, all of that library's offsets are dropped, so no probe
-// reads its structs at a guessed position.
+// disagree with its descriptors, the version they were looked up by does not describe the
+// library that was built (a development snapshot, for example): all of that library's
+// offsets, and grpc-go's version switches, then come from the descriptors alone. What the
+// descriptors don't give stays unknown.
 func applyRuntimeLayouts(fieldOffsets FieldOffsets, layouts runtimeStructs, log *slog.Logger) {
 	disagreeing := map[string]struct{}{}
 	for name, info := range structMembers {
@@ -142,19 +144,40 @@ func applyRuntimeLayouts(fieldOffsets FieldOffsets, layouts runtimeStructs, log 
 		}
 	}
 	for lib := range disagreeing {
-		for _, info := range structMembers {
-			if info.lib != lib {
-				continue
-			}
-			for _, constant := range info.fields {
-				delete(fieldOffsets, constant)
+		useRuntimeLayouts(fieldOffsets, lib, layouts)
+	}
+}
+
+// useRuntimeLayouts replaces every offset of a library by the one its runtime type
+// descriptors give. An offset two structs give differently stays unknown.
+func useRuntimeLayouts(fieldOffsets FieldOffsets, lib string, layouts runtimeStructs) {
+	given := map[GoOffset]map[uint64]struct{}{}
+	for name, info := range structMembers {
+		if info.lib != lib {
+			continue
+		}
+		for field, constant := range info.fields {
+			delete(fieldOffsets, constant)
+			if offset, ok := layouts[name][field]; ok {
+				if given[constant] == nil {
+					given[constant] = map[uint64]struct{}{}
+				}
+				given[constant][offset] = struct{}{}
 			}
 		}
-		if lib == grpcModule {
-			delete(fieldOffsets, GrpcOneSixZero)
-			delete(fieldOffsets, GrpcOneSixNine)
-			delete(fieldOffsets, GrpcOneSevenSeven)
+	}
+	for constant, values := range given {
+		if len(values) == 1 {
+			for offset := range values {
+				fieldOffsets[constant] = offset
+			}
 		}
+	}
+	if lib == grpcModule {
+		delete(fieldOffsets, GrpcOneSixZero)
+		delete(fieldOffsets, GrpcOneSixNine)
+		delete(fieldOffsets, GrpcOneSevenSeven)
+		setGRPCLayoutSwitches(fieldOffsets, layouts)
 	}
 }
 

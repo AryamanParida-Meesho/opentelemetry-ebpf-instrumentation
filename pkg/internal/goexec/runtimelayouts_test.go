@@ -117,10 +117,27 @@ func TestApplyRuntimeLayouts(t *testing.T) {
 
 	offs = FieldOffsets{GrpcOneSixNine: uint64(1), GrpcOneSixZero: uint64(1), GrpcOneSevenSeven: uint64(1), GrpcServerStreamStPtr: uint64(360), GrpcTransportStreamIDPos: uint64(108)}
 	applyRuntimeLayouts(offs, layouts, log)
-	for _, c := range []GoOffset{GrpcServerStreamStPtr, GrpcTransportStreamIDPos, GrpcStConnPos, GrpcOneSixNine, GrpcOneSixZero, GrpcOneSevenSeven} {
-		assert.NotContains(t, offs, c, "a disagreeing gRPC offset drops every gRPC offset (%s)", offsetName(c))
+	assert.Equal(t, uint64(328), offs[GrpcServerStreamStPtr], "a disagreeing offset comes from the descriptor")
+	assert.Equal(t, uint64(16), offs[GrpcStConnPos])
+	for _, c := range []GoOffset{GrpcTransportStreamIDPos, GrpcOneSixNine, GrpcOneSixZero, GrpcOneSevenSeven} {
+		assert.NotContains(t, offs, c, "what the descriptors don't give is unknown (%s)", offsetName(c))
 	}
 	assert.Equal(t, uint64(120), offs[FramerWPos], "other libraries keep theirs")
+
+	// a development snapshot named 1.77.0 with the stream layout before it
+	layouts = runtimeStructs{
+		grpcStreamType:       {"id": 0, "method": 24},
+		grpcServerStreamType: {"Stream": 0, "st": 8},
+		grpcClientStreamType: {"Stream": 0, "ct": 8},
+	}
+	offs = FieldOffsets{GrpcOneSixNine: uint64(1), GrpcOneSixZero: uint64(1), GrpcOneSevenSeven: uint64(1), GrpcServerStreamStPtr: uint64(328), GrpcTransportStreamIDPos: uint64(108), GrpcStreamMethodPtrPos: uint64(16)}
+	applyRuntimeLayouts(offs, layouts, log)
+	for c, want := range map[GoOffset]uint64{
+		GrpcServerStreamStPtr: 8, GrpcTransportStreamIDPos: 0, GrpcStreamMethodPtrPos: 24,
+		GrpcOneSixZero: 1, GrpcOneSixNine: 1, GrpcOneSevenSeven: 0,
+	} {
+		assert.Equal(t, want, offs[c], "the descriptors decide the layout and the switches (%s)", offsetName(c))
+	}
 }
 
 func completeGRPCOffsets() FieldOffsets {
