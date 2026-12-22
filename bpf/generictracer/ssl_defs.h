@@ -93,10 +93,11 @@ handle_ssl_buf(void *ctx, u64 id, ssl_args_t *args, int bytes_len, u8 direction)
             // used by the rest of the SSL lifecycle. We shouldn't rely on the SSL_write
             // being on the same thread as the SSL_read.
             if (conn) {
-                bpf_map_delete_elem(&pid_tid_to_conn, &id);
                 ssl_pid_connection_info_t c;
                 bpf_probe_read(&c, sizeof(ssl_pid_connection_info_t), conn);
+                bpf_map_delete_elem(&pid_tid_to_conn, &id);
                 bpf_map_update_elem(&ssl_to_conn, &ssl_key, &c, BPF_ANY);
+                conn = bpf_map_lookup_elem(&ssl_to_conn, &ssl_key);
             }
         }
 

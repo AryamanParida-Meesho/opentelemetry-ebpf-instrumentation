@@ -590,3 +590,19 @@ func (f fakeServiceFilter) CurrentPIDs(ebpfcommon.PIDType) map[uint32]map[app.PI
 }
 
 func (f fakeServiceFilter) ProcPIDs(ebpfcommon.PIDType) []app.PID { return f.procPIDs }
+
+func TestReclassifiedHTTP2Conn(t *testing.T) {
+	event := &ebpfcommon.TCPRequestInfo{Ssl: 1}
+	event.Pid.HostPid = 1234
+	event.ConnInfo.S_port, event.ConnInfo.D_port = 41906, 9281
+	event.ConnInfo.S_addr[15], event.ConnInfo.D_addr[15] = 1, 2
+
+	key, conn := reclassifiedHTTP2Conn(event)
+	assert.Equal(t, uint32(1234), key.Pid)
+	assert.Equal(t, uint16(41906), key.Conn.S_port)
+	assert.Equal(t, uint16(9281), key.Conn.D_port)
+	assert.Equal(t, event.ConnInfo.S_addr, key.Conn.S_addr)
+	assert.Equal(t, event.ConnInfo.D_addr, key.Conn.D_addr)
+	assert.Equal(t, uint8(1), conn.Flags, "TLS stays, and the connection is not reported as new")
+	assert.Equal(t, uint64(9281)<<16|41906, conn.Id&math.MaxUint32, "an id is made as the kernel makes one, never 0")
+}

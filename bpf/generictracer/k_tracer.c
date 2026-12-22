@@ -454,7 +454,7 @@ cleanup:
 static __always_inline void
 tcp_send_ssl_check(u64 id, void *ssl, pid_connection_info_t *p_conn, u16 orig_dport) {
     bpf_dbg_printk("id=%d, ssl=%llx", id, ssl);
-    if (!ssl) {
+    if (!ssl || (u64)ssl == k_go_tls_conn) {
         return;
     }
     ssl_pid_connection_info_t *s_conn = lookup_ssl_conn(p_conn->pid, ssl);

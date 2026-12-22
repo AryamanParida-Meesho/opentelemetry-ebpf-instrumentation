@@ -50,6 +50,7 @@ typedef enum {
     _cc_tls_pos,
     _cc_tls_vendored_pos,
     _sc_conn_pos,
+    _sc_conn_internal_pos, // net/http/internal/http2, since Go 1.27
     _c_rwc_pos,
     _c_tls_pos,
     _text_reader_r_pos,
@@ -182,6 +183,8 @@ typedef enum {
     _grpc_syscall_conn_type_addr,
     _tls_conn_type_addr,
     _tcp_conn_type_addr,
+    // 1 once every probe of the executable is attached
+    _go_probes_attached,
     _last_go_offset,
 } go_offset_const;
 
@@ -246,4 +249,10 @@ static __always_inline u64 go_offset_of(off_table_t *ot, go_offset off) {
     }
 
     return -1;
+}
+
+// Requests are recorded from here on. The probes that end a request's record, or that see a goroutine end or
+// start, are in place by then, so a record never outlives its request onto a reused goroutine address.
+static __always_inline bool go_probes_attached(off_table_t *ot) {
+    return go_offset_of(ot, (go_offset){.v = _go_probes_attached}) == 1;
 }

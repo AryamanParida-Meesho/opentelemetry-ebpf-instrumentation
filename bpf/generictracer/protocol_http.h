@@ -24,6 +24,7 @@
 #include <common/runtime.h>
 #include <common/sampling.h>
 #include <common/scratch_mem.h>
+#include <common/ssl_connection.h>
 #include <common/trace_helpers.h>
 #include <common/trace_lifecycle.h>
 #include <common/trace_parent.h>
@@ -174,7 +175,7 @@ finish_http(http_info_t *info, pid_connection_info_t *pid_conn, const trace_key_
         bpf_map_delete_elem(&ongoing_http, pid_conn);
     }
 
-    bpf_map_delete_elem(&active_ssl_connections, pid_conn);
+    ssl_request_done(pid_conn);
 }
 
 static __always_inline u64 http_response_bytes_from_sock(struct sock *sk, u8 type) {
@@ -1194,8 +1195,11 @@ static __always_inline int __obi_continue_protocol_http(struct pt_regs *ctx,
     // info about this transaction keep that, don't parse headers. Istio
     // for example can forward headers as-is, which can give us a stale
     // value.
+    // With OTEL_EBPF_GO_KPROBE_SPANS callers do write it under TLS, so the
+    // request's own header decides, as on a plain connection.
     if (meta) {
-        if (meta->type == k_event_type_http_request && found_tp && args->ssl) {
+        if (meta->type == k_event_type_http_request && found_tp && args->ssl &&
+            !g_go_kprobe_goroutines) {
             bpf_dbg_printk("skipping headers parsing because of existing tp info for SSL call");
             args->skip_tp_parsing = 1;
         }

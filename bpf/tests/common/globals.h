@@ -10,6 +10,7 @@
 #include <bpfcore/vmlinux.h>
 
 static bool g_bpf_debug = false;
+static bool g_go_kprobe_goroutines = false;
 static bool g_bpf_traceparent_enabled = false;
 static bool g_bpf_traceresponse_enabled = false;
 static bool g_bpf_header_propagation = false;

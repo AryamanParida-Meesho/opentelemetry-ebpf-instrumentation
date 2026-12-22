@@ -135,33 +135,55 @@ func x86RegisterNumber(register x86asm.Reg) (int, bool) {
 	}
 }
 
-// FindEmulatedStartOffset returns the offset of the conditional jump that ends
-// a Go function's stack-bound check (CMP of RSP or R12 against g.stackguard0,
-// after an optional LEA into R12/R13), or 0 when the function does not start
-// that way. At that jump every register but the flags still holds its value at
-// function entry, and x86 kernels execute a uprobe on a conditional jump by
-// emulating it rather than single-stepping a copy of the instruction.
+// FindEmulatedStartOffset returns the offset of the PUSH BP that follows a Go
+// function's stack-bound check, or 0 when the function does not start that way.
+// The check compares RSP, or RSP less the frame size in R12/R13, against
+// g.stackguard0 and jumps to runtime.morestack, which runs the function again
+// from its first instruction once the stack has grown or the goroutine has
+// yielded. The PUSH is past that, so a probe there sees each call exactly once,
+// with every register but the flags, R12 and R13 as at function entry. x86
+// kernels emulate it for a uprobe instead of single-stepping a copy of it.
+// Without that PUSH the offset is the one of the last jump of the check, which
+// is emulated too.
 func FindEmulatedStartOffset(baseOffset uint64, data []byte) uint64 {
+	const maxCheckInstructions = 6
+
 	index := 0
 	if isENDBRXX(data) {
 		index = endbrSize
 	}
-	for steps := 0; steps < 3 && index < len(data); steps++ {
+	jump, compared := uint64(0), false
+	for steps := 0; steps < maxCheckInstructions && index < len(data); steps++ {
 		instruction, err := x86asm.Decode(data[index:], 64)
 		if err != nil {
-			return 0
+			return jump
 		}
 		switch {
-		case instruction.Op == x86asm.CMP:
-		case instruction.Op == x86asm.LEA && (instruction.Args[0] == x86asm.R12 || instruction.Args[0] == x86asm.R13):
+		case instruction.Op == x86asm.CMP && !compared:
+			compared = true
+		case isStackCheckArithmetic(instruction) && !compared:
 		case isConditionalJump(instruction.Op) && steps > 0:
+			if compared {
+				jump = baseOffset + uint64(index)
+			}
+		case instruction.Op == x86asm.PUSH && instruction.Args[0] == x86asm.RBP && jump != 0:
 			return baseOffset + uint64(index)
 		default:
-			return 0
+			return jump
 		}
 		index += instruction.Len
 	}
-	return 0
+	return jump
+}
+
+// isStackCheckArithmetic reports whether in computes RSP less the frame size
+// into R12 or R13: one LEA, or a MOV and a SUB for the largest frames.
+func isStackCheckArithmetic(in x86asm.Inst) bool {
+	switch in.Op {
+	case x86asm.LEA, x86asm.MOV, x86asm.SUB:
+		return in.Args[0] == x86asm.R12 || in.Args[0] == x86asm.R13
+	}
+	return false
 }
 
 func isConditionalJump(op x86asm.Op) bool {

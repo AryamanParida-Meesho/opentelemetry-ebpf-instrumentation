@@ -27,7 +27,8 @@ type FuncOffsets struct {
 	CallTargets []uint64
 	PadStart    uint64
 	PadOffset   uint64
-	// EmulatedStart is the stack-check jump (FindEmulatedStartOffset), 0 when absent
+	// EmulatedStart is the instruction after the stack check, which each call passes once (FindEmulatedStartOffset);
+	// 0 when absent
 	EmulatedStart uint64
 	// CallSites are, for each direct call to the function found in the executable, the first instruction after
 	// the call that the kernel emulates (no single-step), with the register holding the callee's first result

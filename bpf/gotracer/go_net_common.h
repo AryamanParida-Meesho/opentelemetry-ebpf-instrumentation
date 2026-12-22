@@ -73,10 +73,11 @@ static __always_inline connection_info_t *already_handled_goroutine(go_addr_key_
                                                                     void *fd_ptr) {
     // lookup a grpc connection
     // Sets up the connection info to be grabbed and mapped over the transport to operateHeaders
-    void *tr = bpf_map_lookup_elem(&ongoing_grpc_operate_headers, g_key);
+    const u64 *tr = bpf_map_lookup_elem(&ongoing_grpc_operate_headers, g_key);
     bpf_dbg_printk("tr=%llx", tr);
     if (tr) {
-        grpc_transports_t *t = bpf_map_lookup_elem(&ongoing_grpc_transports, tr);
+        const go_addr_key_t tr_key = {.pid = g_key->pid, .addr = *tr};
+        grpc_transports_t *t = bpf_map_lookup_elem(&ongoing_grpc_transports, &tr_key);
         bpf_dbg_printk("t=%llx", t);
         if (t) {
             if (t->conn.d_port == 0 && t->conn.s_port == 0) {

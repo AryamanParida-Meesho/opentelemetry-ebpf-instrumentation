@@ -13,7 +13,7 @@
 #include <gotracer/types/net_args.h>
 
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __type(key, go_addr_key_t); // goroutine
     __type(value, net_args_t);
     __uint(max_entries, MAX_CONCURRENT_REQUESTS);

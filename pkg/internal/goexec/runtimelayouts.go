@@ -17,6 +17,11 @@ const (
 	// (*Framer).WriteHeaders' HeadersFrameParam argument from registers to the stack on amd64.
 	xnetPriorityParam      = "golang.org/x/net/http2.PriorityParam"
 	xnetPriorityParamField = "urgency"
+
+	grpcStreamType       = "google.golang.org/grpc/internal/transport.Stream"
+	grpcServerStreamType = "google.golang.org/grpc/internal/transport.ServerStream"
+	grpcClientStreamType = "google.golang.org/grpc/internal/transport.ClientStream"
+	grpcHTTP2ServerType  = "google.golang.org/grpc/internal/transport.http2Server"
 )
 
 // wantedRuntimeStructs names the structs whose layout the runtime type descriptors can give:
@@ -31,12 +36,71 @@ func wantedRuntimeStructs() map[string]struct{} {
 	return wanted
 }
 
-// setLayoutVersionSwitches sets the x/net v0.45.0 switch from PriorityParam's layout when
-// the x/net version is unknown.
+// setLayoutVersionSwitches sets the version switches of x/net and grpc-go from the layout
+// of their structs, for each of the two whose version is unknown.
 func setLayoutVersionSwitches(fieldOffsets FieldOffsets, libVersions map[string]string, layouts runtimeStructs) {
-	if _, known := libVersions[xnetModule]; known || layouts == nil {
+	if layouts == nil {
 		return
 	}
+	if _, known := libVersions[grpcModule]; !known {
+		setGRPCLayoutSwitches(fieldOffsets, layouts)
+	}
+	if _, known := libVersions[xnetModule]; !known {
+		setXNetLayoutSwitch(fieldOffsets, layouts)
+	}
+}
+
+// setGRPCLayoutSwitches sets the grpc-go switches from the structs each of those versions
+// changed. A layout that matches none of them leaves the switches unknown.
+func setGRPCLayoutSwitches(fieldOffsets FieldOffsets, layouts runtimeStructs) {
+	stream, ok := layouts[grpcStreamType]
+	if !ok {
+		return
+	}
+	var sixZero, sixNine, sevenSeven uint64
+	if _, before69 := stream["st"]; before69 {
+		// 1.60.0 replaced http2Server's ctx with peer when it gave operateHeaders a context
+		server := layouts[grpcHTTP2ServerType]
+		_, hasCtx := server["ctx"]
+		_, hasPeer := server["peer"]
+		if hasCtx == hasPeer {
+			return
+		}
+		if hasPeer {
+			sixZero = 1
+		}
+	} else {
+		// 1.69.0 split Stream into ServerStream and ClientStream; 1.77.0 made them hold the
+		// Stream itself, where they had a one-word pointer to it
+		held, next, ok := splitStreamLayout(layouts)
+		if !ok || next < held+8 {
+			return
+		}
+		sixZero, sixNine = 1, 1
+		if next > held+8 {
+			sevenSeven = 1
+		}
+	}
+	fieldOffsets[GrpcOneSixZero] = sixZero
+	fieldOffsets[GrpcOneSixNine] = sixNine
+	fieldOffsets[GrpcOneSevenSeven] = sevenSeven
+}
+
+// splitStreamLayout returns the offset of the Stream that ServerStream or ClientStream
+// starts with, and of the field right after it.
+func splitStreamLayout(layouts runtimeStructs) (held, next uint64, ok bool) {
+	for name, after := range map[string]string{grpcServerStreamType: "st", grpcClientStreamType: "ct"} {
+		h, okHeld := layouts[name]["Stream"]
+		n, okNext := layouts[name][after]
+		if okHeld && okNext {
+			return h, n, true
+		}
+	}
+	return 0, 0, false
+}
+
+// setXNetLayoutSwitch sets the x/net v0.45.0 switch from PriorityParam's layout.
+func setXNetLayoutSwitch(fieldOffsets FieldOffsets, layouts runtimeStructs) {
 	priority, ok := layouts[xnetPriorityParam]
 	if !ok {
 		return

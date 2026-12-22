@@ -17,8 +17,9 @@
 
 #include <bpfcore/vmlinux.h>
 
+// Processes that run the same program have objects at the same addresses: the key names its process.
 typedef struct stream_key {
     u64 conn_ptr;
     u32 stream_id;
-    u32 __pad;
+    u32 pid;
 } stream_key_t;

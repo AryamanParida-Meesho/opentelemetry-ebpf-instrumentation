@@ -50,6 +50,7 @@
 #include <gotracer/maps/ongoing_fd_reads.h>
 #include <gotracer/maps/ongoing_large_buffers.h>
 #include <gotracer/maps/ongoing_ssl_ops.h>
+#include <gotracer/maps/take_net_args.h>
 
 #include <pid/pid_helpers.h>
 
@@ -151,45 +152,43 @@ int GUARDED_PROG(obi_uprobe_netFdReadRet, struct pt_regs *, ctx) {
 
     s64 len = (s64)GO_PARAM1(ctx);
 
-    net_args_t *net_ptr = bpf_map_lookup_elem(&ongoing_fd_reads, &g_key);
-
-    if (!net_ptr || !net_ptr->byte_ptr || net_ptr->skip) {
-        if (!http_large_buffer_skip(len) && net_ptr && net_ptr->byte_ptr) {
-            send_http_large_buffers_if_needed(
-                &g_key, &net_ptr->p_conn.conn, (void *)net_ptr->byte_ptr, len, TCP_RECV);
-        }
-
-        bpf_map_delete_elem(&ongoing_fd_reads, &g_key);
+    net_args_t args;
+    if (!take_net_args(&ongoing_fd_reads, &g_key, &args)) {
         return 0;
     }
 
-    void *buf = (void *)net_ptr->byte_ptr;
+    if (!args.byte_ptr || args.skip) {
+        if (!http_large_buffer_skip(len) && args.byte_ptr) {
+            send_http_large_buffers_if_needed(
+                &g_key, &args.p_conn.conn, (void *)args.byte_ptr, len, TCP_RECV);
+        }
+        return 0;
+    }
+
+    void *buf = (void *)args.byte_ptr;
 
     bpf_dbg_printk("buf=%llx, len=%lld === ", (unsigned long long)buf, (long long)len);
     if (buf && len > 0) {
         const int bytes_len = (int)min((s64)__INT_MAX__, len);
 
-        dbg_print_http_connection_info(&net_ptr->p_conn.conn);
+        dbg_print_http_connection_info(&args.p_conn.conn);
 
-        u16 orig_dport = net_ptr->p_conn.conn.d_port;
-        sort_connection_info(&net_ptr->p_conn.conn);
+        u16 orig_dport = args.p_conn.conn.d_port;
+        sort_connection_info(&args.p_conn.conn);
 
-        dbg_print_http_connection_info(&net_ptr->p_conn.conn);
+        dbg_print_http_connection_info(&args.p_conn.conn);
 
-        bpf_map_delete_elem(&ongoing_fd_reads, &g_key);
         // doesn't return
         handle_light_weight_thread_buf(ctx,
                                        (lw_thread_t)goroutine_addr,
                                        (protocol_selector_t){.http = 1, .http2 = 0, .tcp = 1},
-                                       &net_ptr->p_conn,
+                                       &args.p_conn,
                                        buf,
                                        bytes_len,
                                        NO_SSL,
                                        TCP_RECV,
                                        orig_dport);
     }
-
-    bpf_map_delete_elem(&ongoing_fd_reads, &g_key);
 
     return 0;
 }

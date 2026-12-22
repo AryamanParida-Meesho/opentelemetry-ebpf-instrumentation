@@ -132,6 +132,7 @@ const (
 	CcTLSPos
 	CcTLSVendoredPos
 	ScConnPos
+	ScConnInternalPos
 	CRwcPos
 	CTlsPos
 	TextReaderRPos
@@ -264,6 +265,8 @@ const (
 	GrpcSyscallConnTypeAddress
 	TLSConnTypeAddress
 	TCPConnTypeAddress
+	// GoProbesAttached is 1 once every probe of the executable is attached
+	GoProbesAttached
 )
 
 //go:embed offsets.json
@@ -479,10 +482,11 @@ var structMembers = map[string]structInfo{
 			"Fields": MetaHeadersFrameFieldsPtrPos,
 		},
 	},
+	// its own offset: an executable may also hold golang.org/x/net/http2.serverConn, which is laid out differently
 	"net/http/internal/http2.serverConn": {
 		lib: "go",
 		fields: map[string]GoOffset{
-			"conn": ScConnPos,
+			"conn": ScConnInternalPos,
 		},
 	},
 	"net.TCPConn": {

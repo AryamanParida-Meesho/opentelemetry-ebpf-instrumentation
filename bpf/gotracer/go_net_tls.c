@@ -25,6 +25,7 @@
 #include <gotracer/go_large_buffer.h>
 #include <gotracer/maps/go_persist_conn.h>
 #include <gotracer/maps/ongoing_ssl_ops.h>
+#include <gotracer/maps/take_net_args.h>
 
 #include <gotracer/types/net_args.h>
 
@@ -32,6 +33,7 @@
 
 #include <logger/bpf_dbg.h>
 #include <common/preempt_guard.h>
+#include <common/ssl_connection.h>
 
 static __always_inline void *unwrap_conn(void *conn) {
     void *conn_conn = 0;
@@ -39,6 +41,37 @@ static __always_inline void *unwrap_conn(void *conn) {
     bpf_dbg_printk("unwrapped conn %llx", conn_conn);
 
     return conn_conn;
+}
+
+// With OTEL_EBPF_GO_KPROBE_SPANS the kernel probes make the spans of Go processes. Of a TLS connection they see
+// only ciphertext: they leave it alone once it is marked here, and the probes below hand the same parsers its
+// plaintext. False when the connection cannot be told.
+static __always_inline bool go_tls_connection(void *tls_conn, pid_connection_info_t *p_conn) {
+    // tls.Conn starts with the net.Conn it runs over, itself possibly a wrapper
+    if (!tls_conn ||
+        (!tcp_conn_info_from_iface(tls_conn, &p_conn->conn, false) &&
+         !get_conn_info_from_fd(fd_ptr_from_conn(unwrap_conn(tls_conn)), &p_conn->conn, false))) {
+        return false;
+    }
+    if (is_empty_connection_info(&p_conn->conn)) {
+        return false;
+    }
+    p_conn->pid = pid_from_pid_tgid(bpf_get_current_pid_tgid());
+
+    pid_connection_info_t sorted = *p_conn;
+    sort_connection_info(&sorted.conn);
+    mark_go_tls_connection(&sorted);
+    return true;
+}
+
+static __always_inline protocol_selector_t go_tls_protocols(void) {
+    // HTTP/2 is left to the net/http and gRPC probes, unless the kernel probes make the spans
+    return (protocol_selector_t){.http = 1, .http2 = g_go_kprobe_goroutines, .tcp = 1};
+}
+
+static __always_inline lw_thread_t go_tls_lw_thread(void *goroutine_addr) {
+    // the parsers read the goroutine themselves when the kernel probes make the spans
+    return g_go_kprobe_goroutines ? k_lw_thread_none : (lw_thread_t)goroutine_addr;
 }
 
 SEC("uprobe/cryptoTlsRead")
@@ -60,6 +93,14 @@ int GUARDED_PROG(obi_uprobe_cryptoTlsRead, struct pt_regs *, ctx) {
     }
 
     net_args_t args = {0};
+
+    if (g_go_kprobe_goroutines) {
+        if (go_tls_connection(conn, &args.p_conn)) {
+            args.byte_ptr = (u64)buf;
+            bpf_map_update_elem(&ongoing_ssl_ops, &g_key, &args, BPF_ANY);
+        }
+        return 0;
+    }
 
     void *conn_conn = unwrap_conn(conn);
     if (conn_conn) {
@@ -123,48 +164,44 @@ int GUARDED_PROG(obi_uprobe_cryptoTlsReadRet, struct pt_regs *, ctx) {
                    len,
                    err);
 
-    if (len == 0 || err != 0) {
-        goto done;
+    net_args_t args;
+    if (!take_net_args(&ongoing_ssl_ops, &g_key, &args)) {
+        return 0;
     }
 
-    net_args_t *args = bpf_map_lookup_elem(&ongoing_ssl_ops, &g_key);
-    if (args) {
-        bpf_dbg_printk("buf = %s", args->byte_ptr);
+    // the last bytes of a connection come back together with io.EOF
+    if ((s64)len <= 0 || (err != 0 && !g_go_kprobe_goroutines)) {
+        return 0;
+    }
 
-        if (!args->byte_ptr || args->skip) {
-            if (http_large_buffer_skip(len)) {
-                goto done;
-            } else if (args->byte_ptr) {
-                send_http_large_buffers_if_needed(
-                    &g_key, &args->p_conn.conn, (void *)args->byte_ptr, len, TCP_RECV);
-            }
+    bpf_dbg_printk("buf = %s", args.byte_ptr);
 
-            goto done;
+    if (!args.byte_ptr || args.skip) {
+        if (!http_large_buffer_skip(len) && args.byte_ptr) {
+            send_http_large_buffers_if_needed(
+                &g_key, &args.p_conn.conn, (void *)args.byte_ptr, len, TCP_RECV);
         }
-
-        const u16 orig_dport = args->p_conn.conn.d_port;
-        sort_connection_info(&args->p_conn.conn);
-
-        dbg_print_http_connection_info(&args->p_conn.conn);
-
-        // we don't need to mark the connection as SSL, the kprobes on send/receive
-        // never fire for Go programs, we are just calling the buffer handling.
-
-        bpf_map_delete_elem(&ongoing_ssl_ops, &g_key);
-        // doesn't return
-        handle_light_weight_thread_buf(ctx,
-                                       (lw_thread_t)goroutine_addr,
-                                       (protocol_selector_t){.http = 1, .http2 = 0, .tcp = 1},
-                                       &args->p_conn,
-                                       (void *)args->byte_ptr,
-                                       len,
-                                       WITH_SSL,
-                                       TCP_RECV,
-                                       orig_dport);
+        return 0;
     }
 
-done:
-    bpf_map_delete_elem(&ongoing_ssl_ops, &g_key);
+    const u16 orig_dport = args.p_conn.conn.d_port;
+    sort_connection_info(&args.p_conn.conn);
+
+    dbg_print_http_connection_info(&args.p_conn.conn);
+
+    // we don't need to mark the connection as SSL, the kprobes on send/receive
+    // never fire for Go programs, we are just calling the buffer handling.
+
+    // doesn't return
+    handle_light_weight_thread_buf(ctx,
+                                   go_tls_lw_thread(goroutine_addr),
+                                   go_tls_protocols(),
+                                   &args.p_conn,
+                                   (void *)args.byte_ptr,
+                                   len,
+                                   WITH_SSL,
+                                   TCP_RECV,
+                                   orig_dport);
 
     return 0;
 }
@@ -191,6 +228,24 @@ int GUARDED_PROG(obi_uprobe_cryptoTlsWrite, struct pt_regs *, ctx) {
     bpf_dbg_printk("[%d] buf=%s", len, buf);
 
     net_args_t args = {0};
+
+    if (g_go_kprobe_goroutines) {
+        if (go_tls_connection(c, &args.p_conn)) {
+            const u16 orig_dport = args.p_conn.conn.d_port;
+            sort_connection_info(&args.p_conn.conn);
+            // doesn't return
+            handle_light_weight_thread_buf(ctx,
+                                           go_tls_lw_thread(goroutine_addr),
+                                           go_tls_protocols(),
+                                           &args.p_conn,
+                                           buf,
+                                           len,
+                                           WITH_SSL,
+                                           TCP_SEND,
+                                           orig_dport);
+        }
+        return 0;
+    }
 
     void *conn_conn = unwrap_conn(c);
     if (conn_conn) {

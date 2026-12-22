@@ -57,6 +57,11 @@ static unsigned char tp_encoded[] = {
 typedef struct goroutine_metadata_t {
     go_addr_key_t parent;
     u64 timestamp;
+    // The goroutine serving the request this goroutine works for (0: none), and when that goroutine
+    // started the line of goroutines leading here. Both are settled when the goroutine is created: the
+    // goroutines in between may exit, and their addresses be reused, long before this one makes a call.
+    u64 request;
+    u64 request_born;
 } goroutine_metadata;
 
 struct {
@@ -118,10 +123,9 @@ typedef struct grpc_transports {
     tp_info_t tp;
 } grpc_transports_t;
 
-// TODO: use go_addr_key_t as key
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __type(key, void *); // key: pointer to the transport pointer
+    __type(key, go_addr_key_t); // key: the transport
     __type(value, grpc_transports_t);
     __uint(max_entries, MAX_CONCURRENT_REQUESTS);
 } ongoing_grpc_transports SEC(".maps");
@@ -167,48 +171,46 @@ static __always_inline void go_addr_key_from_id(go_addr_key_t *current, void *ad
     go_addr_key_from_id_and_pid(current, addr, pid);
 }
 
+// A new goroutine works for the request its creator serves or, failing that, works for.
+static __always_inline void inherit_request(goroutine_metadata *metadata) {
+    if (bpf_map_lookup_elem(&go_trace_map, &metadata->parent)) {
+        metadata->request = metadata->parent.addr;
+        metadata->request_born = metadata->timestamp;
+        return;
+    }
+
+    const goroutine_metadata *creator = bpf_map_lookup_elem(&ongoing_goroutines, &metadata->parent);
+    if (creator) {
+        metadata->request = creator->request;
+        metadata->request_born = creator->request_born;
+    }
+}
+
+// The goroutine serving the request that current works for, at any depth of goroutine nesting.
 static __always_inline u64 find_parent_goroutine(go_addr_key_t *current) {
     if (!current) {
         return 0;
     }
 
-    u64 r_addr = current->addr;
-    go_addr_key_t *parent = current;
-    u64 born = 0; // when the goroutine stepped up from was created
+    if (bpf_map_lookup_elem(&go_trace_map, current)) { // this goroutine serves the request itself
+        return current->addr;
+    }
 
-    int attempts = 0;
-    do {
-        tp_info_t *p_inv = bpf_map_lookup_elem(&go_trace_map, parent);
-        if (!p_inv) { // not this goroutine running the server request processing
-            // Let's find the parent scope
-            goroutine_metadata *g_metadata =
-                (goroutine_metadata *)bpf_map_lookup_elem(&ongoing_goroutines, parent);
-            if (g_metadata) {
-                // Lookup now to see if the parent was a request
-                // Debug here commented out on purpose to avoid prints in loops.
-                // bpf_printk("lookup %llx -> %llx", r_addr, g_metadata->parent.addr);
-                r_addr = g_metadata->parent.addr;
-                born = g_metadata->timestamp;
-                parent = &g_metadata->parent;
-            } else {
-                break;
-            }
-        } else {
-            // a goroutine belongs to the request its creator served when it was created. A request that
-            // started later on the creator's goroutine (Go reuses them) is another request.
-            if (born && p_inv->ts > born) {
-                return 0;
-            }
-            bpf_dbg_printk("Found parent, r_addr=%lx", r_addr);
-            return r_addr;
-        }
+    const goroutine_metadata *metadata = bpf_map_lookup_elem(&ongoing_goroutines, current);
+    if (!metadata || !metadata->request) {
+        return 0;
+    }
 
-        attempts++;
-        // We loop far back because some clients, e.g. Kafka Franz-Go really nest the
-        // client calls.
-    } while (attempts < 6); // Up to 6 levels of goroutine nesting allowed
+    const go_addr_key_t request = {.addr = metadata->request, .pid = current->pid};
+    const tp_info_t *p_inv = bpf_map_lookup_elem(&go_trace_map, &request);
+    // a goroutine belongs to the request its creator served when it was created. A request that
+    // started later on the creator's goroutine (Go reuses them) is another request.
+    if (!p_inv || p_inv->ts > metadata->request_born) {
+        return 0;
+    }
 
-    return 0;
+    bpf_dbg_printk("Found parent, r_addr=%lx", request.addr);
+    return request.addr;
 }
 
 static __always_inline u64 find_parent_goroutine_in_chain(go_addr_key_t *current) {
@@ -326,7 +328,9 @@ static __always_inline void server_trace_parent(void *goroutine_addr,
     }
     // found_tp memcpy clobbered ts; reset before go_trace_map store
     tp->ts = bpf_ktime_get_ns();
-    bpf_map_update_elem(&go_trace_map, &g_key, tp, BPF_ANY);
+    if (go_probes_attached(get_offsets_table())) {
+        bpf_map_update_elem(&go_trace_map, &g_key, tp, BPF_ANY);
+    }
 
     if (g_bpf_debug) {
         unsigned char tp_buf[TP_MAX_VAL_LENGTH];
@@ -581,6 +585,35 @@ static __always_inline bool go_interface_type_matches(const void *itab, u64 expe
     return actual_type && actual_type == expected_type;
 }
 
+// Follows the leading net.Conn field of each wrapper around a connection (gRPC's syscallConn, TLS,
+// cmux.MuxConn and similar) and reads socket fields only from a verified TCPConn.
+static __always_inline bool
+tcp_conn_info_from_iface(void *iface, connection_info_t *conn, const bool mark_handled) {
+    enum { k_max_conn_depth = 6 };
+    off_table_t *ot = get_offsets_table();
+    const u64 tcp_type = go_offset_of(ot, (go_offset){.v = _tcp_conn_type_addr});
+    if (!tcp_type) {
+        return false;
+    }
+
+    for (u8 depth = 0; depth < k_max_conn_depth; depth++) {
+        void *itab = NULL;
+        void *ptr = NULL;
+        if (bpf_probe_read_user(&itab, sizeof(itab), iface) != 0 || !itab) {
+            return false;
+        }
+        if (bpf_probe_read_user(&ptr, sizeof(ptr), iface + k_go_iface_data_offset) != 0 || !ptr) {
+            return false;
+        }
+        if (go_interface_type_matches(itab, tcp_type)) {
+            get_conn_info_from_fd(fd_ptr_from_conn(ptr), conn, mark_handled);
+            return true;
+        }
+        iface = ptr;
+    }
+    return false;
+}
+
 static __always_inline void *unwrap_tls_conn_info(void *conn_ptr, void *tls_state) {
     if (conn_ptr && tls_state) {
         void *c_ptr = 0;
@@ -634,38 +667,31 @@ static __always_inline void process_meta_frame_headers(void *frame, tp_info_t *t
 }
 
 // Reads the StreamID of the HeadersFrameParam passed to
-// golang.org/x/net/http2.(*Framer).WriteHeaders.
+// (*Framer).WriteHeaders, in golang.org/x/net/http2 and in net/http's copies.
 //
-// Whether that struct is register- or stack-assigned depends on the Go internal
-// ABI's register budget. Counting the receiver, the call needs 11 integer
-// argument registers. amd64 offers 9, so from x/net/http2 v0.45.0 on — when the
-// struct grew past the budget — Go assigns it entirely to the stack, with
-// StreamID as its first field one word above SP (the CALL instruction pushed the
-// return address). arm64 offers 16 (R0-R15), so the struct still fits in
-// registers there and StreamID stays in R1.
+// Counting the receiver, the call needs at least 11 integer argument registers.
+// amd64 offers 9, so Go assigns the struct entirely to the stack, with StreamID
+// as its first field one word above SP (the CALL instruction pushed the return
+// address). BX may still hold it from the caller, but is not an argument: Go
+// does not keep it when the function starts again after its stack has grown.
+// arm64 offers 16 (R0-R15), so the struct fits in registers there and StreamID
+// stays in R1.
 // https://github.com/golang/go/blob/master/src/cmd/compile/abi-internal.md
-static __always_inline u64 golang_stream_id(struct pt_regs *ctx, off_table_t *ot) {
+static __always_inline u64 golang_stream_id(struct pt_regs *ctx) {
 #ifdef __TARGET_ARCH_x86
-    const u64 on_stack = go_offset_of(ot, (go_offset){.v = _http2_zero_forty_five_zero});
+    enum { k_stream_id_offset = 0x8 };
+    const void *sp = (const void *)PT_REGS_SP(ctx);
 
-    if (on_stack) {
-        const void *sp = (const void *)PT_REGS_SP(ctx);
-
-        bpf_dbg_printk("sp=%llx", sp);
-
-        // StreamID is a u32; reading it as such avoids depending on the
-        // struct's alignment padding.
-        u32 stream_id = 0;
-        const u8 k_stream_id_offset = 0x8;
-
-        if (bpf_probe_read_user(&stream_id, sizeof(stream_id), sp + k_stream_id_offset) != 0) {
-            bpf_dbg_printk("couldn't read stream_id");
-            return 0;
-        }
-
-        return stream_id;
+    // StreamID is a u32; reading it as such avoids depending on the struct's
+    // alignment padding.
+    u32 stream_id = 0;
+    if (bpf_probe_read_user(&stream_id, sizeof(stream_id), sp + k_stream_id_offset) != 0) {
+        bpf_dbg_printk("couldn't read stream_id");
+        return 0;
     }
-#endif
 
+    return stream_id;
+#else
     return (u64)GO_PARAM2(ctx);
+#endif
 }

@@ -33,7 +33,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __type(key, u64);                 // the persistConn
+    __type(key, go_addr_key_t);       // the persistConn
     __type(value, connection_info_t); // its connection, as read from the netFD
     __uint(max_entries, MAX_CONCURRENT_REQUESTS);
     __uint(pinning, OBI_PIN_INTERNAL);
@@ -64,7 +64,8 @@ static __always_inline void persist_conn_publish(const go_addr_key_t *g_key,
         return;
     }
 
-    bpf_map_update_elem(&go_persist_conn_info, pc, conn, BPF_ANY);
+    const go_addr_key_t pc_key = {.pid = g_key->pid, .addr = *pc};
+    bpf_map_update_elem(&go_persist_conn_info, &pc_key, conn, BPF_ANY);
     bpf_map_delete_elem(&go_persist_conn_writer, g_key);
     store_go_handled_connection_info(conn);
 }
@@ -75,5 +76,6 @@ static __always_inline connection_info_t *persist_conn_lookup(const go_addr_key_
         return NULL;
     }
 
-    return bpf_map_lookup_elem(&go_persist_conn_info, pc);
+    const go_addr_key_t pc_key = {.pid = g_key->pid, .addr = *pc};
+    return bpf_map_lookup_elem(&go_persist_conn_info, &pc_key);
 }

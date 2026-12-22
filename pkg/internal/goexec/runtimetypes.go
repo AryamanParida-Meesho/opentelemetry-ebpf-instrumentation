@@ -19,7 +19,7 @@ import (
 // when it carries neither DWARF nor a module list, as rules_go (Bazel) builds do.
 
 const (
-	// internal/abi.Type on 64-bit targets, unchanged from Go 1.14 to Go 1.26.
+	// internal/abi.Type on 64-bit targets, unchanged from Go 1.14 to Go 1.27.
 	rtTypeSize   = 48
 	rtTypeTFlag  = 20
 	rtTypeKind   = 23
@@ -29,10 +29,13 @@ const (
 	rtKindMask   = 0x1f
 	rtKindArray  = 17
 	rtKindChan   = 18
+	rtKindFunc   = 19
+	rtKindIface  = 20
 	rtKindMap    = 21
 	rtKindPtr    = 22
 	rtKindSlice  = 23
 	rtKindStruct = 25
+	rtKindLast   = 26 // unsafe.Pointer
 
 	rtTFlagUncommon  = 1 << 0
 	rtTFlagExtraStar = 1 << 1
@@ -44,10 +47,29 @@ const (
 	rtStructFieldTyp   = 8
 	rtStructFieldStart = 16
 
-	// runtime.moduledata on 64-bit targets, Go 1.20 to Go 1.26.
+	// Bytes of the other descriptor kinds ahead of their uncommon part, and of the
+	// lists that follow it, as Go 1.27 lays descriptors out one after another.
+	rtArraySize     = rtTypeSize + 24
+	rtChanSize      = rtTypeSize + 16
+	rtFuncSize      = rtTypeSize + 8
+	rtFuncOutCount  = rtTypeSize + 2
+	rtFuncVariadic  = 1 << 15
+	rtIfaceSize     = rtTypeSize + 8 + 24
+	rtIfaceMethods  = rtTypeSize + 16
+	rtMapSize       = rtTypeSize + 88
+	rtPtrSize       = rtTypeSize + 8
+	rtUncommonSize  = 16
+	rtUncommonCount = 4
+	rtMethodSize    = 16
+
+	// runtime.moduledata on 64-bit targets, Go 1.20 to Go 1.27.
 	rtModuledataText   = 176
 	rtModuledataTypes  = 296
-	rtModuledataETypes = 304
+	rtModuledataETypes = 304 // Go 1.20 to 1.26
+	// Go 1.27 has typedesclen here and etypes one word later: it dropped typelinks and
+	// itablinks, and keeps every descriptor in one table that starts one word into types.
+	rtModuledataTypeDescLen = 304
+	rtTypeTableStart        = 8
 	// internal/abi.ITab: Inter, then Type.
 	rtITabType = 8
 
@@ -61,8 +83,9 @@ var rtModuledataLinks = [][2]uint64{{360, 384}, {352, 376}}
 
 // The Go language versions whose type descriptors and moduledata match the constants above.
 const (
-	rtFirstGo = "go1.20"
-	rtLastGo  = "go1.26"
+	rtFirstGo     = "go1.20"
+	rtTypeTableGo = "go1.27"
+	rtLastGo      = "go1.27"
 )
 
 // runtimeStructs maps "<package path>.<type name>" to the byte offset of each field.
@@ -84,7 +107,7 @@ func (in *inspection) runtimeStructLayouts(wanted map[string]struct{}) (runtimeS
 	}
 	lang := goversion.Lang(goVersionText)
 	if lang == "" || goversion.Compare(lang, rtFirstGo) < 0 || goversion.Compare(lang, rtLastGo) > 0 {
-		return nil, fmt.Errorf("runtime type layouts are read for Go 1.20 to 1.26, not %q", goVersionText)
+		return nil, fmt.Errorf("runtime type layouts are read for Go 1.20 to 1.27, not %q", goVersionText)
 	}
 	md, err := in.moduledata()
 	if err != nil {
@@ -92,7 +115,7 @@ func (in *inspection) runtimeStructLayouts(wanted map[string]struct{}) (runtimeS
 	}
 	relocs := buildRelocationInfo(ef)
 	if resolveAddr(ef, md.addr+rtModuledataText, relocs) != md.text {
-		return nil, errors.New("moduledata layout is not the Go 1.20-1.26 one")
+		return nil, errors.New("moduledata layout is not the Go 1.20-1.27 one")
 	}
 	w := runtimeTypeWalker{
 		ef:     ef,
@@ -101,6 +124,15 @@ func (in *inspection) runtimeStructLayouts(wanted map[string]struct{}) (runtimeS
 		wanted: wanted,
 		seen:   map[uint64]struct{}{},
 		found:  runtimeStructs{},
+	}
+	if goversion.Compare(lang, rtTypeTableGo) >= 0 {
+		if err := w.pushTypeTable(readAddr(ef, md.addr+rtModuledataTypeDescLen)); err != nil {
+			return nil, err
+		}
+		if err := w.run(); err != nil {
+			return nil, err
+		}
+		return w.found, nil
 	}
 	etypes := resolveAddr(ef, md.addr+rtModuledataETypes, relocs)
 	if w.types == 0 || etypes <= w.types {
@@ -179,6 +211,74 @@ func (w *runtimeTypeWalker) push(t uint64) {
 	}
 	w.seen[t] = struct{}{}
 	w.stack = append(w.stack, t)
+}
+
+// pushTypeTable adds every descriptor of a Go 1.27 type table, which holds them one after
+// another, each at a word boundary.
+func (w *runtimeTypeWalker) pushTypeTable(size uint64) error {
+	if w.types == 0 || size <= rtTypeTableStart || size > rtMaxTypes*rtTypeSize {
+		return errors.New("invalid type descriptor table in moduledata")
+	}
+	end := w.types + size
+	for t := w.types + rtTypeTableStart; t < end; {
+		t = (t + 7) &^ 7
+		header, err := readVirtualMemory(w.ef, t, rtTypeSize)
+		if err != nil {
+			return fmt.Errorf("reading type descriptor table: %w", err)
+		}
+		length, ok := w.descriptorSize(t, header)
+		if !ok {
+			return errors.New("type descriptor table holds an unknown descriptor")
+		}
+		w.push(t)
+		t += length
+	}
+	return nil
+}
+
+// descriptorSize returns the bytes the descriptor at t takes in a Go 1.27 type table.
+func (w *runtimeTypeWalker) descriptorSize(t uint64, header []byte) (uint64, bool) {
+	var size, list uint64
+	switch kind := header[rtTypeKind] & rtKindMask; kind {
+	case 0:
+		return 0, false
+	case rtKindArray:
+		size = rtArraySize
+	case rtKindChan:
+		size = rtChanSize
+	case rtKindFunc:
+		counts, err := readVirtualMemory(w.ef, t+rtTypeSize, 4)
+		if err != nil {
+			return 0, false
+		}
+		in := binary.LittleEndian.Uint16(counts)
+		out := binary.LittleEndian.Uint16(counts[rtFuncOutCount-rtTypeSize:]) &^ rtFuncVariadic
+		size, list = rtFuncSize, 8*(uint64(in)+uint64(out))
+	case rtKindIface:
+		size, list = rtIfaceSize, 8*readAddr(w.ef, t+rtIfaceMethods)
+	case rtKindMap:
+		size = rtMapSize
+	case rtKindPtr, rtKindSlice:
+		size = rtPtrSize
+	case rtKindStruct:
+		size, list = rtStructSize, rtStructFieldSize*readAddr(w.ef, t+rtStructFields+8)
+	default:
+		if kind > rtKindLast {
+			return 0, false
+		}
+		size = rtTypeSize
+	}
+	if list > rtMaxFields*rtStructFieldSize {
+		return 0, false
+	}
+	if header[rtTypeTFlag]&rtTFlagUncommon != 0 {
+		methods, err := readVirtualMemory(w.ef, t+size+rtUncommonCount, 2)
+		if err != nil {
+			return 0, false
+		}
+		size += rtUncommonSize + rtMethodSize*uint64(binary.LittleEndian.Uint16(methods))
+	}
+	return size + list, true
 }
 
 // run follows every type reachable from the roots: element types of pointers, slices,

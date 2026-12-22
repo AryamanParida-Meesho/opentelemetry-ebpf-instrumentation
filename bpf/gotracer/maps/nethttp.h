@@ -52,8 +52,8 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __type(key, void *); // key: pointer to the request header map
-    __type(value, u64);  // the goroutine of the transport request
+    __type(key, go_addr_key_t); // key: pointer to the request header map
+    __type(value, u64);         // the goroutine of the transport request
     __uint(max_entries, MAX_CONCURRENT_REQUESTS);
 } header_req_map SEC(".maps");
 

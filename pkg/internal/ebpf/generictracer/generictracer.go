@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"os"
 	"sync"
 	"syscall"
@@ -1182,17 +1183,27 @@ func (p *Tracer) watchForMisclassifedEvents(ctx context.Context) {
 		case e := <-ebpfcommon.MisclassifiedEvents:
 			if e.EventType == ebpfcommon.EventTypeKHTTP2 {
 				if p.bpfObjects.OngoingHttp2Connections != nil {
-					err := p.bpfObjects.OngoingHttp2Connections.Put(
-						&BpfPidConnectionInfoT{Conn: bpfConnInfoT(e.TCPInfo.ConnInfo), Pid: e.TCPInfo.Pid.HostPid},
-						BpfHttp2ConnInfoDataT{Flags: e.TCPInfo.Ssl, Id: 0}, // no new connection flag (0x3)
-					)
-					if err != nil {
+					key, conn := reclassifiedHTTP2Conn(e.TCPInfo)
+					// the kernel may have told the connection by itself since: its record,
+					// with the place of every frame and the state of both tables, stays
+					err := p.bpfObjects.OngoingHttp2Connections.Update(&key, &conn, ebpf.UpdateNoExist)
+					if err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
 						p.log.Debug("error writing HTTP2/gRPC connection info", "error", err)
 					}
 				}
 			}
 		}
 	}
+}
+
+// reclassifiedHTTP2Conn is the kernel's record of a connection that user space told to
+// be HTTP/2. Its id is made as the kernel makes one: requests are only named on a
+// connection that has an id. It lacks the new connection flag (0x2), as header blocks
+// may have gone by unread.
+func reclassifiedHTTP2Conn(event *ebpfcommon.TCPRequestInfo) (BpfPidConnectionInfoT, BpfHttp2ConnInfoDataT) {
+	conn := bpfConnInfoT(event.ConnInfo)
+	id := uint64(rand.Uint32())<<32 | uint64(conn.D_port)<<16 | uint64(conn.S_port)
+	return BpfPidConnectionInfoT{Conn: conn, Pid: event.Pid.HostPid}, BpfHttp2ConnInfoDataT{Flags: event.Ssl, Id: id}
 }
 
 // Cilium 0.19.0+ is adding a new private field to all the BpfConnectionInfoT

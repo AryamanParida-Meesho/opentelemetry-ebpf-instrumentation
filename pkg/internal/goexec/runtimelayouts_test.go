@@ -66,6 +66,40 @@ func TestSetLayoutVersionSwitches(t *testing.T) {
 	assert.NotContains(t, offs, HTTP2ZeroFortyFive, "no PriorityParam layout leaves the switch unknown")
 }
 
+func TestSetLayoutVersionSwitchesGRPC(t *testing.T) {
+	const stream, server, client, http2Server = grpcStreamType, grpcServerStreamType, grpcClientStreamType, grpcHTTP2ServerType
+	cases := map[string]struct {
+		layouts runtimeStructs
+		want    []uint64 // 1.60.0, 1.69.0 and 1.77.0 switches; nil when they stay unknown
+	}{
+		"1.59":                       {runtimeStructs{stream: {"id": 0, "st": 8, "ct": 24}, http2Server: {"ctx": 8, "conn": 32}}, []uint64{0, 0, 0}},
+		"1.60":                       {runtimeStructs{stream: {"id": 0, "st": 8, "ct": 24}, http2Server: {"peer": 64, "conn": 16}}, []uint64{1, 0, 0}},
+		"1.69":                       {runtimeStructs{stream: {"id": 0, "method": 24}, server: {"Stream": 0, "st": 8}, client: {"Stream": 0, "ct": 8}}, []uint64{1, 1, 0}},
+		"1.77":                       {runtimeStructs{stream: {"id": 108, "method": 16}, server: {"Stream": 0, "st": 112}, client: {"Stream": 0, "ct": 112}}, []uint64{1, 1, 1}},
+		"1.77 client only":           {runtimeStructs{stream: {"id": 108}, client: {"Stream": 0, "ct": 112}}, []uint64{1, 1, 1}},
+		"no Stream":                  {runtimeStructs{server: {"Stream": 0, "st": 8}}, nil},
+		"no http2Server before 1.69": {runtimeStructs{stream: {"id": 0, "st": 8}}, nil},
+		"no split stream":            {runtimeStructs{stream: {"id": 0}}, nil},
+		"unknown order":              {runtimeStructs{stream: {"id": 0}, server: {"Stream": 16, "st": 0}}, nil},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			offs := FieldOffsets{}
+			setLayoutVersionSwitches(offs, map[string]string{"go": "1.26.0"}, c.layouts)
+			for i, constant := range []GoOffset{GrpcOneSixZero, GrpcOneSixNine, GrpcOneSevenSeven} {
+				if c.want == nil {
+					assert.NotContains(t, offs, constant)
+				} else {
+					assert.Equal(t, c.want[i], offs[constant])
+				}
+			}
+			offs = FieldOffsets{}
+			setLayoutVersionSwitches(offs, map[string]string{"go": "1.26.0", grpcModule: "v1.83.1"}, c.layouts)
+			assert.Empty(t, offs, "a known grpc-go version decides the switches")
+		})
+	}
+}
+
 func TestApplyRuntimeLayouts(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	layouts := runtimeStructs{
@@ -149,7 +183,7 @@ func TestRuntimeStructLayoutsOfThisExecutable(t *testing.T) {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		t.Skip("reads the running test executable as a 64-bit ELF")
 	}
-	_ = layoutProbeStringer
+	require.Empty(t, layoutProbeStringer.String()) // a use, which keeps the type in this executable
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	ef, err := elf.Open(exe)
@@ -158,7 +192,7 @@ func TestRuntimeStructLayoutsOfThisExecutable(t *testing.T) {
 
 	name := "go.opentelemetry.io/obi/pkg/internal/goexec.layoutProbe"
 	layouts, err := newInspection(ef).runtimeStructLayouts(map[string]struct{}{name: {}})
-	if err != nil && strings.Contains(err.Error(), "read for Go 1.20 to 1.26") {
+	if err != nil && strings.Contains(err.Error(), "read for Go 1.20 to 1.27") {
 		t.Skip(err)
 	}
 	require.NoError(t, err)

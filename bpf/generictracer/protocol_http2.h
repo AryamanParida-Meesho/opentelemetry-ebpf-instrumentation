@@ -17,6 +17,7 @@
 #include <common/http_buf_size.h>
 #include <common/ringbuf.h>
 #include <common/sampling.h>
+#include <common/ssl_connection.h>
 #include <common/trace_lifecycle.h>
 #include <common/trace_parent.h>
 
@@ -1058,12 +1059,15 @@ static __always_inline int h2_server_finalize(void *ctx, const bool use_bpf_loop
         return 0;
     }
 
-    if (!valid_trace(tp_p->tp.trace_id)) {
+    const bool unnamed = !valid_trace(tp_p->tp.trace_id);
+    if (unnamed) {
         find_trace_for_server_request(
             &g_ctx->stream.pid_conn.conn, &tp_p->tp, k_event_type_http_request);
     }
 
-    if (!valid_trace(tp_p->tp.trace_id)) {
+    // with OTEL_EBPF_GO_KPROBE_SPANS a traceparent in the request's own headers decides over what its connection
+    // carries, which many streams share
+    if (unnamed && (g_go_kprobe_goroutines || !valid_trace(tp_p->tp.trace_id))) {
         u32 hpack_off;
         const u32 hpack_len = h2_hpack_window(h2g_info, &hpack_off);
         // a miss leaves tp invalid and commit assigns a new trace id
@@ -1133,7 +1137,7 @@ int GUARDED_PROG(obi_protocol_http2_grpc_handle_end_frame, void *, ctx) {
         void *offset = (unsigned char *)g_ctx->args.u_buf + buf_pos;
         http2_grpc_end(&g_ctx->stream, &g_ctx->prev_info, offset);
 
-        bpf_map_delete_elem(&active_ssl_connections, &g_ctx->args.pid_conn);
+        ssl_request_done(&g_ctx->args.pid_conn);
 
         h2_forget_stream(g_ctx);
     } else {

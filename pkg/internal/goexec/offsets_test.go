@@ -4,10 +4,12 @@
 package goexec
 
 import (
+	"debug/dwarf"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/obi/pkg/internal/testutil"
 )
@@ -103,4 +105,43 @@ func TestOffsetsSupportsEmbeddedSDKActivation(t *testing.T) {
 		assert.False(t, offsets.SupportsEmbeddedSDKActivation())
 		offsets.Field[field] = value
 	}
+}
+
+// An offset that several structs define has one value per executable, so the structs of it that one executable
+// holds must have the field at the same place.
+func TestOffsets_SharedByStructsThatAgree(t *testing.T) {
+	type field struct {
+		name   string
+		offset int64
+	}
+	found := map[GoOffset][]field{}
+	reader := grpcElf.Reader()
+	for {
+		entry, err := reader.Next()
+		require.NoError(t, err)
+		if entry == nil {
+			break
+		}
+		name, _ := entry.Val(dwarf.AttrName).(string)
+		info, ok := structMembers[name]
+		if entry.Tag != dwarf.TagStructType || !ok {
+			continue
+		}
+		typ, err := grpcElf.Type(entry.Offset)
+		require.NoError(t, err)
+		for _, member := range typ.(*dwarf.StructType).Field {
+			if id, ok := info.fields[member.Name]; ok {
+				found[id] = append(found[id], field{name: name + "." + member.Name, offset: member.ByteOffset})
+			}
+		}
+	}
+
+	shared := 0
+	for _, fields := range found {
+		for _, other := range fields[1:] {
+			shared++
+			assert.Equal(t, fields[0].offset, other.offset, "%s and %s share an offset", fields[0].name, other.name)
+		}
+	}
+	assert.Positive(t, shared, "the executable holds structs that share an offset")
 }

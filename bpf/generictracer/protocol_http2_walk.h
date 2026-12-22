@@ -34,6 +34,7 @@ enum {
 };
 
 #include <common/h2_frame_walk.h>
+#include <common/ssl_connection.h>
 
 #include <generictracer/h2_flow.h>
 
@@ -158,7 +159,7 @@ h2_walk_end_stream(grpc_frames_ctx_t *g_ctx, h2_walk_t *w, unsigned char *mem, u
         unindex_http_server_trace(key->pid_conn.pid, &info->tp);
     }
     bpf_map_delete_elem(&ongoing_http2_grpc, key);
-    bpf_map_delete_elem(&active_ssl_connections, &g_ctx->args.pid_conn);
+    ssl_request_done(&g_ctx->args.pid_conn);
 
     // without this the per-stream entries would leak until the LRU evicts them
     egress_key_t e_key = {

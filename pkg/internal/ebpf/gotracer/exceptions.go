@@ -242,11 +242,16 @@ func (p *Tracer) readExceptionEvents(ctx context.Context, eventContext *ebpfcomm
 	)(ctx, eventContext.ExceptionInput)
 }
 
-// RegisterExecutable keeps the symbols of an executable readable until
-// UnregisterExecutable, for whichever of its processes captures exceptions.
-// The symbol table is only loaded for the first exception.
+// RegisterExecutable is called when every probe of an executable is attached. It
+// keeps the symbols of the executable readable until UnregisterExecutable, for
+// whichever of its processes captures exceptions. The symbol table is only loaded
+// for the first exception.
 func (p *Tracer) RegisterExecutable(fileInfo *exec.FileInfo) {
-	if !p.exceptionsEnabled || fileInfo == nil {
+	if fileInfo == nil {
+		return
+	}
+	p.markProbesAttached(fileInfo)
+	if !p.exceptionsEnabled {
 		return
 	}
 

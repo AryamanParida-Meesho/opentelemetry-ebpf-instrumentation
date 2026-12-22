@@ -4,6 +4,7 @@
 package goexec
 
 import (
+	"debug/dwarf"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -49,8 +50,54 @@ func TestGo127HTTP2BinaryMetadata(t *testing.T) {
 		CcFramerVendoredPos,
 		FramerWPos,
 		MetaHeadersFrameFieldsPtrPos,
-		ScConnPos,
+		ScConnInternalPos,
 	} {
 		assert.Contains(t, offsets, field)
 	}
+}
+
+// The probes of net/http/internal/http2 read its request types, which the runtime type metadata of a stripped
+// executable does not always name, at these offsets (bpf/gotracer/go_nethttp.c).
+func TestGo127HTTP2RequestLayouts(t *testing.T) {
+	goVersion, _, err := getGoDetails(smallELF)
+	require.NoError(t, err)
+	if !goVersionAtLeast(goVersion, minGoRuntimeTypeMetadataVersion) {
+		t.Skip("net/http/internal/http2 is not available")
+	}
+	elfFile := compileELF(tools.ProjectDir() + "/pkg/internal/goexec/testdata/http2/main.go")
+	t.Cleanup(func() { require.NoError(t, elfFile.Close()) })
+	data, err := elfFile.DWARF()
+	require.NoError(t, err)
+
+	want := map[string]map[string]int64{
+		"net/http/internal/http2.ClientRequest": {
+			"Method": 16, "URL": 32, "Header": 40, "ContentLength": 96,
+		},
+		"net/http/internal/http2.ServerRequest": {
+			"Proto": 16, "ProtoMajor": 32, "ProtoMinor": 40, "Method": 48, "URL": 64, "Host": 104, "ContentLength": 120,
+		},
+	}
+	found := map[string]map[string]int64{}
+	reader := data.Reader()
+	for {
+		entry, err := reader.Next()
+		require.NoError(t, err)
+		if entry == nil {
+			break
+		}
+		name, _ := entry.Val(dwarf.AttrName).(string)
+		fields, ok := want[name]
+		if entry.Tag != dwarf.TagStructType || !ok {
+			continue
+		}
+		typ, err := data.Type(entry.Offset)
+		require.NoError(t, err)
+		found[name] = map[string]int64{}
+		for _, field := range typ.(*dwarf.StructType).Field {
+			if _, ok := fields[field.Name]; ok {
+				found[name][field.Name] = field.ByteOffset
+			}
+		}
+	}
+	assert.Equal(t, want, found)
 }

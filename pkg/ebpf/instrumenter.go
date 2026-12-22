@@ -1565,8 +1565,10 @@ func (i *instrumenter) gatherGoOffsets(goProbes map[string][]*ebpfcommon.ProbeDe
 }
 
 // goProbesEmulatedStart (env OTEL_EBPF_GO_PROBES_EMULATED_START=true) attaches
-// each Go entry probe on the function's stack-check jump instead of its first
-// instruction, where the kernel runs it without single-stepping (test option).
+// each Go entry probe right after the function's stack check instead of on its
+// first instruction. Go runs a function again from its first instruction when the
+// stack grows or the goroutine yields, so only there is each call seen exactly
+// once, and the kernel runs that instruction without single-stepping.
 var goProbesEmulatedStart = os.Getenv("OTEL_EBPF_GO_PROBES_EMULATED_START") == "true"
 
 func applyGoProbeOffset(probe *ebpfcommon.ProbeDesc, offs goexec.FuncOffsets) bool {

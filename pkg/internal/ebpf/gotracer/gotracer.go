@@ -571,6 +571,20 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	return m
 }
 
+// markProbesAttached lets the probes record the requests of an executable, once every probe of it is attached.
+func (p *Tracer) markProbesAttached(fileInfo *exec.FileInfo) {
+	identity := goOffsetsMapKey(fileInfo)
+	offTable := BpfOffTableT{}
+	if err := p.bpfObjects.GoOffsetsMap.Lookup(identity, &offTable); err != nil {
+		p.log.Error("reading Go offsets map failed", "pid", fileInfo.Pid(), "ino", fileInfo.Ino(), "error", err)
+		return
+	}
+	offTable.Table[goexec.GoProbesAttached] = 1
+	if err := p.bpfObjects.GoOffsetsMap.Put(identity, offTable); err != nil {
+		p.log.Error("setting Go offsets map failed", "pid", fileInfo.Pid(), "ino", fileInfo.Ino(), "error", err)
+	}
+}
+
 func (p *Tracer) RegisterOffsets(fileInfo *exec.FileInfo, offsets *goexec.Offsets) {
 	p.recordGoChannelOffsetAvailability(fileInfo, offsets)
 
@@ -625,6 +639,7 @@ func (p *Tracer) RegisterOffsets(fileInfo *exec.FileInfo, offsets *goexec.Offset
 		goexec.CcTLSPos,
 		goexec.CcTLSVendoredPos,
 		goexec.ScConnPos,
+		goexec.ScConnInternalPos,
 		goexec.CRwcPos,
 		goexec.CTlsPos,
 		goexec.TextReaderRPos,
@@ -1853,7 +1868,7 @@ func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc {
 			End:   p.bpfObjects.ObiUprobeRoundTripReturn, // return is the same as for http 1.1
 		}},
 		"net/http/internal/http2.(*ClientConn).RoundTrip": {{
-			Start: p.bpfObjects.ObiUprobeHttp2RoundTrip,
+			Start: p.bpfObjects.ObiUprobeHttp2RoundTripInternal,
 			End:   p.bpfObjects.ObiUprobeRoundTripReturn,
 		}},
 		"net/http.(*http2responseWriter).handlerDone": {{
@@ -2589,7 +2604,7 @@ func (p *Tracer) goH2OwnershipProbeGroups() []ebpfcommon.GoProbeGroup {
 				{
 					Symbol: goH2OwnershipProbeSymbols[4],
 					Probe: &ebpfcommon.ProbeDesc{
-						Start: p.bpfObjects.ObiUprobeHttp2ClientStreamEncodeAndWriteHeaders,
+						Start: p.bpfObjects.ObiUprobeHttp2ClientStreamEncodeAndWriteHeadersInternal,
 						End:   p.bpfObjects.ObiUprobeHttp2ClientStreamEncodeAndWriteHeadersReturns,
 					},
 				},
