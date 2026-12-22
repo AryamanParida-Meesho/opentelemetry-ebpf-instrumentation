@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -179,6 +180,37 @@ type ProbeDesc struct {
 	// "any" (End reads no result register) or "" (only sites where no register changed since the call).
 	// End then runs at the matching call sites only.
 	CallSiteReg string
+
+	// StandIn, when set, makes Start stand in for the probe of another function; see StandIn.
+	StandIn *StandIn
+}
+
+// StandIn describes a probe that takes the place of the probe on function For where the compiler copied For into
+// its callers, as profile-guided builds do: such a copy never runs For's own body. The probe runs at direct calls
+// to its own symbol, sees that symbol's arguments, and is not attached to the symbol's body.
+type StandIn struct {
+	// For is the function the compiler copied. The probe runs only in programs where it did.
+	For string
+	// Into names the callers whose copies count, or prefixes of them ending in '*'. Empty means any.
+	Into []string
+	// OnlyForCalls names functions that only For, or one another, call directly: any other direct call to them is
+	// made by a copy of For. Without it, a caller in Into that makes the probed call and does not call For holds one.
+	OnlyForCalls []string
+	// In names the functions whose calls are probed once OnlyForCalls shows a copy, written like Into, which it
+	// defaults to.
+	In []string
+	// NotIn names callers that are neither probed nor hold a copy.
+	NotIn []string
+	// Replaces is set when the probed calls also cover For's own body, whose probe is then left out.
+	Replaces bool
+}
+
+// MatchesFunc reports whether one of patterns, function names or prefixes ending in '*', matches name.
+func MatchesFunc(patterns []string, name string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool {
+		prefix, isPrefix := strings.CutSuffix(pattern, "*")
+		return name == pattern || isPrefix && strings.HasPrefix(name, prefix)
+	})
 }
 
 // GoProbe associates an ordered Go symbol with the eBPF program attached to it.

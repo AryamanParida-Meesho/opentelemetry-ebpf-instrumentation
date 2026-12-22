@@ -682,6 +682,8 @@ func (p *Tracer) RegisterOffsets(fileInfo *exec.FileInfo, offsets *goexec.Offset
 		goexec.HchanDataqsizPos,
 		goexec.HchanSendxPos,
 		goexec.HchanRecvxPos,
+		// goroutine creation
+		goexec.RuntimeMCurgPos,
 		// go jsonrpc
 		goexec.GoJsonrpcRequestHeaderServiceMethodPos,
 		// go mongodb
@@ -2338,7 +2340,91 @@ func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc {
 		}}
 	}
 
-	return dropGoProbeEnds(skipGoProbes(m, os.Getenv(goProbesSkipEnv)), os.Getenv(goProbesNoEndEnv))
+	return p.addStandIns(dropGoProbeEnds(skipGoProbes(m, os.Getenv(goProbesSkipEnv)), os.Getenv(goProbesNoEndEnv)))
+}
+
+const (
+	newproc1Symbol         = "runtime.newproc1"
+	grpcInvokeSymbol       = "google.golang.org/grpc.(*ClientConn).Invoke"
+	grpcNewStreamSymbol    = "google.golang.org/grpc.(*ClientConn).NewStream"
+	grpcClientStreamSymbol = "google.golang.org/grpc.newClientStream"
+	grpcTransportPackage   = "google.golang.org/grpc/internal/transport."
+	grpcStreamSymbol       = grpcTransportPackage + "(*http2Client).NewStream"
+	writeSubsetSymbol      = "net/http.Header.writeSubset"
+	requestWriteSymbol     = "net/http.(*Request).write"
+)
+
+// addStandIns adds the probes that take over for one of m where the compiler copied its function into the callers.
+func (p *Tracer) addStandIns(m map[string][]*ebpfcommon.ProbeDesc) map[string][]*ebpfcommon.ProbeDesc {
+	add := func(symbol string, start, end *ebpf.Program, in ebpfcommon.StandIn) {
+		if len(m[in.For]) == 0 {
+			return
+		}
+		m[symbol] = append(m[symbol], &ebpfcommon.ProbeDesc{Start: start, End: end, StandIn: &in})
+		for _, name := range slices.Concat(in.OnlyForCalls, in.Into) {
+			if _, ok := m[name]; !ok && !strings.HasSuffix(name, "*") {
+				m[name] = nil // looked up, not probed: whether it is there, and who calls it
+			}
+		}
+	}
+
+	// the go statement queues the goroutine it created
+	add("runtime.runqput", p.bpfObjects.ObiUprobeRuntimeNewprocMerged, nil,
+		ebpfcommon.StandIn{For: newproc1Symbol, Into: []string{"runtime.newproc.func1"}})
+
+	// NewStream hands its receiver, context and call header to createHeaderFields in the same registers
+	add(grpcTransportPackage+"(*http2Client).createHeaderFields", p.bpfObjects.ObiUprobeTransportHttp2ClientNewStream, nil,
+		ebpfcommon.StandIn{For: grpcStreamSymbol})
+
+	if d := m[grpcInvokeSymbol]; len(d) > 0 && d[0].End == nil {
+		// Invoke starts its stream with newClientStream, directly or through an interceptor that is given invoke
+		add(grpcClientStreamSymbol, p.bpfObjects.ObiUprobeGrpcNewClientStream, nil, ebpfcommon.StandIn{
+			For:          grpcInvokeSymbol,
+			OnlyForCalls: []string{"google.golang.org/grpc.invoke", grpcClientStreamSymbol},
+			NotIn:        []string{grpcNewStreamSymbol, "google.golang.org/grpc.NewClientStream"},
+			Replaces:     true,
+		})
+	}
+
+	// WriteHeaders hands the frame it built to endWrite
+	add("golang.org/x/net/http2.(*Framer).endWrite",
+		p.bpfObjects.ObiUprobeGrpcFramerWriteHeadersMerged, p.bpfObjects.ObiUprobeGrpcFramerWriteHeadersReturns,
+		ebpfcommon.StandIn{For: "golang.org/x/net/http2.(*Framer).WriteHeaders", Into: []string{
+			grpcTransportPackage + "(*loopyWriter).writeHeader",
+			grpcTransportPackage + "(*loopyWriter).originateStream*",
+			grpcTransportPackage + "(*loopyWriter).clientHeaderHandler*",
+			grpcTransportPackage + "(*loopyWriter).headerHandler*",
+			grpcTransportPackage + "(*loopyWriter).handle*",
+		}})
+	for _, h2 := range []struct{ framer, conn, stream string }{
+		{"golang.org/x/net/http2.(*Framer)", "golang.org/x/net/http2.(*ClientConn)", "golang.org/x/net/http2.(*clientStream)"},
+		{"net/http.(*http2Framer)", "net/http.(*http2ClientConn)", "net/http.(*http2clientStream)"},
+		{"net/http/internal/http2.(*Framer)", "net/http/internal/http2.(*ClientConn)", "net/http/internal/http2.(*clientStream)"},
+	} {
+		add(h2.framer+".endWrite",
+			p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersMerged, p.bpfObjects.ObiUprobeHttp2FramerWriteHeadersReturns,
+			ebpfcommon.StandIn{For: h2.framer + ".WriteHeaders",
+				Into: []string{h2.conn + ".writeHeaders", h2.stream + ".encodeAndWriteHeaders*"}})
+	}
+
+	// A request's header block goes from the call to sortedKeyValues to the call that returns the sorter to its
+	// pool. The writer is an argument of Request.write only.
+	for symbol, d := range map[string]struct {
+		start *ebpf.Program
+		in    []string
+	}{
+		requestWriteSymbol:                {p.bpfObjects.ObiUprobeRequestWriteMerged, []string{"net/http.(*persistConn).writeLoop"}},
+		"net/http.Header.sortedKeyValues": {p.bpfObjects.ObiUprobeWriteSubsetMerged, nil},
+		"sync.(*Pool).Put":                {p.bpfObjects.ObiUprobeWriteSubsetReturns, nil},
+	} {
+		add(symbol, d.start, nil, ebpfcommon.StandIn{
+			For:          writeSubsetSymbol,
+			Into:         []string{requestWriteSymbol},
+			OnlyForCalls: []string{"net/http.Header.sortedKeyValues"},
+			In:           d.in,
+		})
+	}
+	return m
 }
 
 // goProbesSkipEnv names Go functions that get no probe: comma-separated

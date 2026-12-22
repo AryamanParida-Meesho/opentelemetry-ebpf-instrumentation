@@ -19,6 +19,7 @@
 #include <bpfcore/bpf_helpers.h>
 #include <bpfcore/bpf_builtins.h>
 
+#include <common/h2_defs.h>
 #include <common/globals.h>
 #include <common/go_addr_key.h>
 #include <common/map_sizing.h>
@@ -184,6 +185,32 @@ static __always_inline void inherit_request(goroutine_metadata *metadata) {
         metadata->request = creator->request;
         metadata->request_born = creator->request_born;
     }
+}
+
+enum offsets : u8 {
+    k_g_m_off = 0x30, // g.m, laid out in go_runtime.c
+};
+
+// The goroutine that the thread with scheduler stack g0 runs, 0 when it runs none. g0 and that goroutine both
+// point to the thread's m, so an offset that is not m.curg's reads as none and never as another goroutine.
+static __always_inline u64 goroutine_on_thread(u64 g0, u64 curg_pos) {
+    u64 m = 0, m_g0 = 0, curg = 0, curg_m = 0;
+    if (!curg_pos || curg_pos == (u64)-1) {
+        return 0;
+    }
+    if (bpf_probe_read_user(&m, sizeof(m), (void *)(g0 + k_g_m_off)) || !m) {
+        return 0;
+    }
+    if (bpf_probe_read_user(&m_g0, sizeof(m_g0), (void *)m) || m_g0 != g0) { // m.g0 is its first field
+        return 0;
+    }
+    if (bpf_probe_read_user(&curg, sizeof(curg), (void *)(m + curg_pos)) || !curg || curg == g0) {
+        return 0;
+    }
+    if (bpf_probe_read_user(&curg_m, sizeof(curg_m), (void *)(curg + k_g_m_off)) || curg_m != m) {
+        return 0;
+    }
+    return curg;
 }
 
 // The goroutine serving the request that current works for, at any depth of goroutine nesting.
@@ -694,4 +721,26 @@ static __always_inline u64 golang_stream_id(struct pt_regs *ctx) {
 #else
     return (u64)GO_PARAM2(ctx);
 #endif
+}
+
+static __always_inline u32
+http2_frame_stream_id(const unsigned char header[k_h2_frame_header_len]) {
+    return ((u32)(header[5] & 0x7f) << 24) | ((u32)header[6] << 16) | ((u32)header[7] << 8) |
+           header[8];
+}
+
+// framer_headers_stream_id is the stream of the HEADERS frame a Framer has built and not written yet, 0 when that
+// frame is of another type.
+static __always_inline u32 framer_headers_stream_id(off_table_t *ot, void *framer) {
+    const u64 framer_w_pos = go_offset_of(ot, (go_offset){.v = _framer_w_pos});
+    void *buf = 0;
+    unsigned char header[k_h2_frame_header_len] = {};
+    if (!framer || framer_w_pos == (u64)-1 ||
+        bpf_probe_read_user(
+            &buf, sizeof(buf), framer + framer_w_pos + 2 * k_go_iface_data_offset) != 0 ||
+        !buf || bpf_probe_read_user(header, sizeof(header), buf) != 0 ||
+        header[3] != k_h2_frame_headers) {
+        return 0;
+    }
+    return http2_frame_stream_id(header);
 }

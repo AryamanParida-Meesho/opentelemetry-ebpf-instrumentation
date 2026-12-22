@@ -265,6 +265,8 @@ const (
 	GrpcSyscallConnTypeAddress
 	TLSConnTypeAddress
 	TCPConnTypeAddress
+	// RuntimeMCurgPos is the offset of curg, the goroutine a thread runs, in runtime.m
+	RuntimeMCurgPos
 	// GoProbesAttached is 1 once every probe of the executable is attached
 	GoProbesAttached
 )

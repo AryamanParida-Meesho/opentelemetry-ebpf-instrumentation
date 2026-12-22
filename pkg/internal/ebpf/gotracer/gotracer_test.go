@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -856,7 +857,10 @@ func TestHeaderPropagationRespectsModeAndWriteUserSupport(t *testing.T) {
 				if tt.writeProbesEnabled {
 					assert.Contains(t, probes, symbol)
 				} else {
-					assert.NotContains(t, probes, symbol)
+					// a probe that stands in for a tracing probe writes no header
+					assert.False(t, slices.ContainsFunc(probes[symbol], func(d *ebpfcommon.ProbeDesc) bool {
+						return d.StandIn == nil || !slices.Contains(tracingProbeSymbols, d.StandIn.For)
+					}), symbol)
 				}
 			}
 			for _, symbol := range tracingProbeSymbols {

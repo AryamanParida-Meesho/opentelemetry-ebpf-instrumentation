@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1517,7 +1518,14 @@ func handleSymbolDataReadFailure(
 func (i *instrumenter) gatherGoOffsets(goProbes map[string][]*ebpfcommon.ProbeDesc) {
 	log := ilog().With("probes", "gatherGoOffsets")
 
+	standIns, replaced := i.resolveStandIns(goProbes)
+
 	for symbolName, descs := range goProbes {
+		if replaced[symbolName] {
+			goProbes[symbolName] = nil
+			continue
+		}
+
 		offsets, ok := i.offsets.Funcs[symbolName]
 
 		if !ok || len(offsets) == 0 {
@@ -1541,6 +1549,10 @@ func (i *instrumenter) gatherGoOffsets(goProbes map[string][]*ebpfcommon.ProbeDe
 
 		resolved := make([]*ebpfcommon.ProbeDesc, 0, len(descs)*len(offsets))
 		for _, probe := range descs {
+			if probe.StandIn != nil {
+				resolved = append(resolved, standIns[probe]...)
+				continue
+			}
 			resolvedForProbe := 0
 			for _, offs := range offsets {
 				if probe.End != nil && len(offs.Returns) == 0 {
@@ -1595,6 +1607,101 @@ func applyGoProbeOffset(probe *ebpfcommon.ProbeDesc, offs goexec.FuncOffsets) bo
 		}
 	}
 	return !probe.Skip
+}
+
+// resolveStandIns places the probes of goProbes that stand in for a function the compiler copied into its callers.
+// replaced names the functions whose own probe they take over completely.
+func (i *instrumenter) resolveStandIns(
+	goProbes map[string][]*ebpfcommon.ProbeDesc,
+) (resolved map[*ebpfcommon.ProbeDesc][]*ebpfcommon.ProbeDesc, replaced map[string]bool) {
+	resolved, replaced = map[*ebpfcommon.ProbeDesc][]*ebpfcommon.ProbeDesc{}, map[string]bool{}
+
+	for symbolName, descs := range goProbes {
+		for _, probe := range descs {
+			if probe.StandIn == nil {
+				continue
+			}
+			log := ilog().With("function", probe.StandIn.For, "call", symbolName)
+			calls, unseen := standInCalls(probe.StandIn, i.offsets.Funcs, symbolName)
+			for _, call := range calls {
+				probeCopy := *probe
+				probeCopy.Skip = false
+				probeCopy.StartOffset = call.Offset
+				if probe.End != nil {
+					if call.After == 0 {
+						unseen = append(unseen, call.Caller)
+						continue
+					}
+					probeCopy.ReturnOffsets = []uint64{call.After}
+				}
+				resolved[probe] = append(resolved[probe], &probeCopy)
+			}
+			if places := len(resolved[probe]); places > 0 {
+				replaced[probe.StandIn.For] = replaced[probe.StandIn.For] || probe.StandIn.Replaces
+				log.Info("function copied into its callers, probing a call they make instead", "places", places)
+			}
+			if len(unseen) > 0 {
+				log.Warn("function copied into its callers with no call to probe instead", "callers", unseen)
+			}
+		}
+	}
+	return resolved, replaced
+}
+
+// standInCalls returns the calls the stand-in probe on symbol attaches to, and the callers known to hold a copy of
+// in.For that make no such call.
+func standInCalls(
+	in *ebpfcommon.StandIn, funcs map[string][]goexec.FuncOffsets, symbol string,
+) (calls []goexec.DirectCall, unseen []string) {
+	matches := func(patterns []string, caller string) bool {
+		return (len(patterns) == 0 || ebpfcommon.MatchesFunc(patterns, caller)) && !slices.Contains(in.NotIn, caller)
+	}
+	callsTo := func(name string, keep func(caller string) bool) (calls []goexec.DirectCall) {
+		for _, offs := range funcs[name] {
+			for _, c := range offs.DirectCalls {
+				if keep(c.Caller) {
+					calls = append(calls, c)
+				}
+			}
+		}
+		return calls
+	}
+
+	if len(in.OnlyForCalls) > 0 {
+		copies := map[string]bool{}
+		for _, name := range in.OnlyForCalls {
+			for _, c := range callsTo(name, func(caller string) bool {
+				return caller != in.For && !slices.Contains(in.OnlyForCalls, caller) && matches(in.Into, caller)
+			}) {
+				copies[c.Caller] = true
+			}
+		}
+		if len(copies) == 0 {
+			return nil, nil
+		}
+		probed := in.In
+		if len(probed) == 0 {
+			probed = in.Into
+		}
+		calls = callsTo(symbol, func(caller string) bool { return matches(probed, caller) })
+		if len(calls) == 0 {
+			unseen = slices.Sorted(maps.Keys(copies))
+		}
+		return calls, unseen
+	}
+
+	callsFor := map[string]bool{in.For: true}
+	for _, c := range callsTo(in.For, func(string) bool { return true }) {
+		callsFor[c.Caller] = true
+	}
+	calls = callsTo(symbol, func(caller string) bool { return !callsFor[caller] && matches(in.Into, caller) })
+	for _, caller := range in.Into {
+		made := func(c goexec.DirectCall) bool { return c.Caller == caller }
+		if len(callsFor) > 1 && !callsFor[caller] && len(funcs[caller]) > 0 && !slices.ContainsFunc(calls, made) {
+			unseen = append(unseen, caller)
+		}
+	}
+	return calls, unseen
 }
 
 func callSiteOffsets(sites []goexec.CallSite, reg string) []uint64 {

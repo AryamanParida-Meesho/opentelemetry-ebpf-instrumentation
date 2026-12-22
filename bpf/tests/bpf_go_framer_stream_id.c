@@ -3,7 +3,8 @@
 
 // gotracer/go_common.h: (*Framer).WriteHeaders takes its stream id from the
 // stack on amd64, where Go assigns the frame's parameters, whatever the
-// registers hold.
+// registers hold. framer_headers_stream_id reads it from the frame the Framer
+// has built, for the call to endWrite that follows.
 //
 // Run from repo root:
 //   make -C bpf/tests bpf_go_framer_stream_id && bpf/tests/bpf_go_framer_stream_id
@@ -90,6 +91,27 @@ int main(void) {
 
     readable = false;
     expect(golang_stream_id(&regs) == 0, "an unreadable stack gives no stream id");
+
+    readable = true;
+    unsigned char frame[] = {0, 0, 0, 1, 0x4, 0x80, 0, 0x10, 0x01, 0x88}; // HEADERS, reserved bit set, stream 4097
+    struct {
+        u64 before[3];
+        u64 w[2]; // io.Writer
+        unsigned char *wbuf;
+        u64 wbuf_len, wbuf_cap;
+    } framer = {.wbuf = frame, .wbuf_len = sizeof(frame), .wbuf_cap = sizeof(frame)};
+    static off_table_t ot;
+    ot.table[_framer_w_pos] = sizeof(framer.before);
+
+    expect(framer_headers_stream_id(&ot, &framer) == 4097, "the built frame names its stream");
+    frame[3] = 0;
+    expect(framer_headers_stream_id(&ot, &framer) == 0, "a DATA frame is not a header block");
+    frame[3] = 1;
+    framer.wbuf = NULL;
+    expect(framer_headers_stream_id(&ot, &framer) == 0, "no frame, no stream");
+    expect(framer_headers_stream_id(&ot, NULL) == 0, "no framer, no stream");
+    ot.table[_framer_w_pos] = (u64)-1;
+    expect(framer_headers_stream_id(&ot, &framer) == 0, "an unknown layout gives no stream");
 
     printf("ok\n");
     return 0;

@@ -28,6 +28,8 @@ type inspection struct {
 	// noModuleList is set when the executable recorded no module list, so its library
 	// offsets came from its user-agent text and runtime type descriptors.
 	noModuleList bool
+	// mCurg is the offset of curg in runtime.m, 0 when the executable's code does not show it.
+	mCurg uint64
 }
 
 // dwarfFacts holds what the runtime ABI and struct member lookups read from

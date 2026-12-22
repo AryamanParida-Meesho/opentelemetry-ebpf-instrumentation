@@ -132,8 +132,11 @@ func (in *inspection) instrumentationPoints(funcNames []string) (map[string][]Fu
 			storeFunctionOffset(allOffsets, candidate.requestedName, offs)
 		}
 	}
-	if wanted := callSiteReturnFuncs(); len(wanted) > 0 {
-		addCallSiteReturns(elfF, symTab, allOffsets, wanted, ilog)
+	if scan := newCallScan(elfF, symTab, ilog); scan != nil {
+		if wanted := callSiteReturnFuncs(); len(wanted) > 0 {
+			addCallSiteReturns(scan, allOffsets, wanted, ilog)
+		}
+		in.addDirectCalls(scan, allOffsets)
 	}
 
 	return allOffsets, nil
@@ -153,10 +156,14 @@ func callSiteReturnFuncs() map[string]bool {
 	return wanted
 }
 
-// addCallSiteReturns fills CallSites for the wanted functions: it scans the executable segment for CALL
-// rel32 instructions aimed at each function and decodes every function holding one, so only real
-// instruction boundaries count.
-func addCallSiteReturns(elfF *elf.File, symTab *gosym.Table, all map[string][]FuncOffsets, wanted map[string]bool, ilog *slog.Logger) {
+// callScan finds the functions of an executable that call a given function directly.
+type callScan struct {
+	prog  *elf.Prog
+	text  []byte
+	funcs []gosym.Func
+}
+
+func newCallScan(elfF *elf.File, symTab *gosym.Table, ilog *slog.Logger) *callScan {
 	var prog *elf.Prog
 	for _, p := range elfF.Progs {
 		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 {
@@ -165,56 +172,144 @@ func addCallSiteReturns(elfF *elf.File, symTab *gosym.Table, all map[string][]Fu
 		}
 	}
 	if prog == nil {
-		return
+		return nil
 	}
 	text := make([]byte, prog.Filesz)
 	if _, err := prog.ReadAt(text, 0); err != nil {
-		ilog.Debug("call site returns: reading text", "error", err)
-		return
+		ilog.Debug("direct calls: reading text", "error", err)
+		return nil
 	}
 	funcs := slices.Clone(symTab.Funcs)
 	slices.SortFunc(funcs, func(a, b gosym.Func) int { return cmp.Compare(a.Entry, b.Entry) })
+	return &callScan{prog: prog, text: text, funcs: funcs}
+}
+
+// code returns the code of the function called name, nil when the executable has none.
+func (s *callScan) code(name string) []byte {
+	i := slices.IndexFunc(s.funcs, func(f gosym.Func) bool { return f.Name == name })
+	if i < 0 || s.funcs[i].Entry < s.prog.Vaddr || s.funcs[i].End-s.prog.Vaddr > uint64(len(s.text)) {
+		return nil
+	}
+	return s.text[s.funcs[i].Entry-s.prog.Vaddr : s.funcs[i].End-s.prog.Vaddr]
+}
+
+// callVisitor is given a function that may call the one asked for, its file offset and its code. It decodes the
+// code itself, so only real instruction boundaries count.
+type callVisitor func(f *gosym.Func, base uint64, code []byte)
+
+// callers reads the code once and visits, for each file offset in targets, every function holding the bytes of a
+// CALL rel32 aimed at it.
+func (s *callScan) callers(targets map[uint64][]callVisitor) {
+	type pair struct {
+		target uint64
+		caller int
+	}
+	visited := map[pair]bool{}
+	for pos := 0; pos+5 <= len(s.text); pos++ {
+		if s.text[pos] != 0xe8 {
+			continue
+		}
+		target := s.prog.Off + uint64(int64(pos)+5+int64(int32(binary.LittleEndian.Uint32(s.text[pos+1:]))))
+		visitors := targets[target]
+		if visitors == nil {
+			continue
+		}
+		va := s.prog.Vaddr + uint64(pos)
+		fi, _ := slices.BinarySearchFunc(s.funcs, va, func(f gosym.Func, v uint64) int {
+			switch {
+			case f.End <= v:
+				return -1
+			case f.Entry > v:
+				return 1
+			}
+			return 0
+		})
+		if fi >= len(s.funcs) || s.funcs[fi].Entry > va || va >= s.funcs[fi].End || visited[pair{target, fi}] {
+			continue
+		}
+		visited[pair{target, fi}] = true
+		f := &s.funcs[fi]
+		if f.End-s.prog.Vaddr > uint64(len(s.text)) {
+			continue
+		}
+		for _, visit := range visitors {
+			visit(f, f.Entry-s.prog.Vaddr+s.prog.Off, s.text[f.Entry-s.prog.Vaddr:f.End-s.prog.Vaddr])
+		}
+	}
+}
+
+// addCallSiteReturns fills CallSites for the wanted functions.
+func addCallSiteReturns(scan *callScan, all map[string][]FuncOffsets, wanted map[string]bool, ilog *slog.Logger) {
+	targets := map[uint64][]callVisitor{}
 	for name, list := range all {
 		if !wanted[name] {
 			continue
 		}
 		for i := range list {
-			target := list[i].Start
-			targetVA := int64(target) - int64(prog.Off) + int64(prog.Vaddr)
-			decoded := map[int]bool{}
-			for pos := 0; pos+5 <= len(text); pos++ {
-				if text[pos] != 0xe8 {
-					continue
-				}
-				rel := int64(int32(binary.LittleEndian.Uint32(text[pos+1:])))
-				if int64(prog.Vaddr)+int64(pos)+5+rel != targetVA {
-					continue
-				}
-				va := prog.Vaddr + uint64(pos)
-				fi, _ := slices.BinarySearchFunc(funcs, va, func(f gosym.Func, v uint64) int {
-					switch {
-					case f.End <= v:
-						return -1
-					case f.Entry > v:
-						return 1
-					}
-					return 0
-				})
-				if fi >= len(funcs) || funcs[fi].Entry > va || va >= funcs[fi].End || decoded[fi] {
-					continue
-				}
-				decoded[fi] = true
-				f := funcs[fi]
-				if f.End-prog.Vaddr > uint64(len(text)) {
-					continue
-				}
-				sites := FindCallSiteReturns(f.Entry-prog.Vaddr+prog.Off, text[f.Entry-prog.Vaddr:f.End-prog.Vaddr], target)
-				list[i].CallSites = append(list[i].CallSites, sites...)
+			offs := &list[i]
+			targets[offs.Start] = append(targets[offs.Start], func(f *gosym.Func, base uint64, code []byte) {
+				sites := FindCallSiteReturns(base, code, offs.Start)
+				offs.CallSites = append(offs.CallSites, sites...)
 				ilog.Debug("call site returns", "function", name, "caller", f.Name, "sites", sites)
-			}
+			})
 		}
-		all[name] = list
 	}
+	scan.callers(targets)
+}
+
+const (
+	runqputFunc = "runtime.runqput"
+	systemStack = "runtime.systemstack"
+	anyCaller   = ""
+)
+
+// directCallFuncs are the functions whose direct calls are recorded, each with the only caller that matters. A
+// profile-guided build (default.pgo) copies a hot function into its callers, where a probe on the function's own
+// body sees nothing. The calls that body makes are still there, with the same arguments, so a probe on one of them
+// stands in for the function (ProbeDesc.StandIn).
+var directCallFuncs = map[string]string{
+	"runtime.newproc1":                       anyCaller,
+	runqputFunc:                              anyCaller,
+	"google.golang.org/grpc.invoke":          anyCaller,
+	"google.golang.org/grpc.newClientStream": anyCaller,
+	"google.golang.org/grpc/internal/transport.(*http2Client).NewStream":          anyCaller,
+	"google.golang.org/grpc/internal/transport.(*http2Client).createHeaderFields": anyCaller,
+	"golang.org/x/net/http2.(*Framer).WriteHeaders":                               anyCaller,
+	"golang.org/x/net/http2.(*Framer).endWrite":                                   anyCaller,
+	"net/http.(*http2Framer).WriteHeaders":                                        anyCaller,
+	"net/http.(*http2Framer).endWrite":                                            anyCaller,
+	"net/http/internal/http2.(*Framer).WriteHeaders":                              anyCaller,
+	"net/http/internal/http2.(*Framer).endWrite":                                  anyCaller,
+	"net/http.(*Request).write":                                                   anyCaller,
+	"net/http.Header.sortedKeyValues":                                             anyCaller,
+	"sync.(*Pool).Put":                                                            "net/http.(*Request).write",
+}
+
+func (in *inspection) addDirectCalls(scan *callScan, all map[string][]FuncOffsets) {
+	if len(all[runqputFunc]) > 0 {
+		in.mCurg = FindMCurgOffset(scan.code(systemStack))
+	}
+	targets := map[uint64][]callVisitor{}
+	for name, only := range directCallFuncs {
+		list := all[name]
+		for i := range list {
+			offs := &list[i]
+			targets[offs.Start] = append(targets[offs.Start], func(f *gosym.Func, base uint64, code []byte) {
+				if caller := unvendored(f.Name); only == anyCaller || caller == only {
+					offs.DirectCalls = append(offs.DirectCalls, FindDirectCalls(caller, base, code, offs.Start)...)
+				}
+			})
+		}
+	}
+	scan.callers(targets)
+}
+
+// unvendored is a function's name without the path of the module that vendors it.
+func unvendored(name string) string {
+	if _, own, ok := strings.Cut(name, "/vendor/"); ok {
+		return own
+	}
+	return name
 }
 
 func requestedFunctionName(rawName string, functions map[string]struct{}) (string, bool, bool) {

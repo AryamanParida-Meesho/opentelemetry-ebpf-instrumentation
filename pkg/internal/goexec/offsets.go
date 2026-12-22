@@ -34,6 +34,19 @@ type FuncOffsets struct {
 	// the call that the kernel emulates (no single-step), with the register holding the callee's first result
 	// there; filled only for functions named in OTEL_EBPF_GO_PROBES_CALLSITE_RETURNS (FindCallSiteReturns)
 	CallSites []CallSite
+	// DirectCalls are the CALL instructions aimed at the function itself; filled only for the functions in
+	// directCallFuncs
+	DirectCalls []DirectCall
+}
+
+// DirectCall is a CALL instruction aimed at a function, in the function named Caller. A probe on it sees the
+// callee's arguments in their registers, and x86 kernels emulate it instead of single-stepping a copy.
+type DirectCall struct {
+	Caller string
+	Offset uint64
+	// After is an instruction past the call, reached with the stack pointer and the goroutine register as the call
+	// left them: the first one x86 kernels emulate too, or else the one right after the call.
+	After uint64
 }
 
 // CallSite is a place where a return probe sees the same state as at the callee's RET: every register but
@@ -125,6 +138,9 @@ func inspectOffsets(execElf *exec.FileInfo, in *inspection, funcs []string) (*Of
 	structFieldOffsets, err := in.structMemberOffsets()
 	if err != nil {
 		return nil, fmt.Errorf("checking struct members in file %s: %w", execElf.ProExeLinkPath(), err)
+	}
+	if in.mCurg != 0 {
+		structFieldOffsets[RuntimeMCurgPos] = in.mCurg
 	}
 	if in.noModuleList {
 		if err := checkNoModuleListOffsets(found, structFieldOffsets, in.elf.Machine); err != nil {

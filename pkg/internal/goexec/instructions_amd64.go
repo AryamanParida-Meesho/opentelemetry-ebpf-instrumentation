@@ -202,50 +202,60 @@ func isConditionalJump(op x86asm.Op) bool {
 // R14 (the goroutine) must keep their values. Reg says which register then holds the callee's first result.
 // Call sites followed by anything else (an epilogue, a register-clobbering sequence) are left out.
 func FindCallSiteReturns(baseOffset uint64, data []byte, callee uint64) []CallSite {
-	type decoded struct {
-		index int
-		inst  x86asm.Inst
-	}
-	var insts []decoded
-	if err := walkX86Instructions(data, func(index int, instruction x86asm.Inst) {
-		insts = append(insts, decoded{index: index, inst: instruction})
-	}); err != nil {
+	insts, err := decodeAll(data)
+	if err != nil {
 		return nil
 	}
 	var sites []CallSite
 	for i, d := range insts {
-		if d.inst.Op != x86asm.CALL {
-			continue
-		}
-		rel, ok := d.inst.Args[0].(x86asm.Rel)
-		if !ok || int64(baseOffset)+int64(d.index+d.inst.Len)+int64(rel) != int64(callee) {
-			continue
-		}
-		holders := map[x86asm.Reg]bool{x86asm.RAX: true}
-		pristine := true
-		for j := i + 1; j < len(insts) && j <= i+8; j++ {
-			in := insts[j].inst
-			if callSiteEmulated(in) {
-				reg := ""
-				if holders[x86asm.RAX] {
-					reg = "AX"
-				} else if holders[x86asm.RBX] {
-					reg = "BX"
-				}
-				sites = append(sites, CallSite{Offset: baseOffset + uint64(insts[j].index), Reg: reg, Pristine: pristine})
-				break
-			}
-			if !callSiteTransparent(in, holders) {
-				break
-			}
-			if dst, ok := in.Args[0].(x86asm.Reg); ok && in.Op != x86asm.TEST && in.Op != x86asm.CMP && in.Op != x86asm.NOP {
-				if _, gpr := gpr64(dst); gpr {
-					pristine = false
-				}
+		if isCallTo(d.inst, baseOffset+uint64(d.index), callee) {
+			if site, ok := afterCall(baseOffset, insts[i+1:], 8); ok {
+				sites = append(sites, site)
 			}
 		}
 	}
 	return sites
+}
+
+type decodedInst struct {
+	index int
+	inst  x86asm.Inst
+}
+
+func decodeAll(data []byte) ([]decodedInst, error) {
+	var insts []decodedInst
+	err := walkX86Instructions(data, func(index int, instruction x86asm.Inst) {
+		insts = append(insts, decodedInst{index: index, inst: instruction})
+	})
+	return insts, err
+}
+
+// afterCall returns the first of the instructions following a CALL that the kernel emulates, if it is among the
+// first limit of them and only instructions callSiteTransparent accepts come before it.
+func afterCall(baseOffset uint64, next []decodedInst, limit int) (CallSite, bool) {
+	holders := map[x86asm.Reg]bool{x86asm.RAX: true}
+	pristine := true
+	for _, d := range next[:min(len(next), limit)] {
+		in := d.inst
+		if callSiteEmulated(in) {
+			reg := ""
+			if holders[x86asm.RAX] {
+				reg = "AX"
+			} else if holders[x86asm.RBX] {
+				reg = "BX"
+			}
+			return CallSite{Offset: baseOffset + uint64(d.index), Reg: reg, Pristine: pristine}, true
+		}
+		if !callSiteTransparent(in, holders) {
+			break
+		}
+		if dst, ok := in.Args[0].(x86asm.Reg); ok && in.Op != x86asm.TEST && in.Op != x86asm.CMP && in.Op != x86asm.NOP {
+			if _, gpr := gpr64(dst); gpr {
+				pristine = false
+			}
+		}
+	}
+	return CallSite{}, false
 }
 
 func callSiteEmulated(in x86asm.Inst) bool {
@@ -311,4 +321,61 @@ func gpr64(r x86asm.Reg) (x86asm.Reg, bool) {
 		}
 	}
 	return 0, false
+}
+
+// FindDirectCalls returns the CALL instructions aimed at callee in the function caller (data, at file offset
+// baseOffset).
+func FindDirectCalls(caller string, baseOffset uint64, data []byte, callee uint64) []DirectCall {
+	insts, err := decodeAll(data)
+	if err != nil {
+		return nil
+	}
+	var calls []DirectCall
+	for i, d := range insts {
+		if at := baseOffset + uint64(d.index); isCallTo(d.inst, at, callee) {
+			call := DirectCall{Caller: caller, Offset: at}
+			if site, ok := afterCall(baseOffset, insts[i+1:], 32); ok {
+				call.After = site.Offset
+			} else if i+1 < len(insts) {
+				call.After = baseOffset + uint64(insts[i+1].index)
+			}
+			calls = append(calls, call)
+		}
+	}
+	return calls
+}
+
+func isCallTo(in x86asm.Inst, offset, callee uint64) bool {
+	rel, ok := in.Args[0].(x86asm.Rel)
+	return ok && in.Op == x86asm.CALL && int64(offset)+int64(in.Len)+int64(rel) == int64(callee)
+}
+
+// FindMCurgOffset returns the offset of curg in runtime.m, 0 when the code does not show it. runtime.systemstack
+// (data) checks that its goroutine, in AX, is the one its thread runs: it compares AX with m.gsignal and then with
+// m.curg, before its first call.
+func FindMCurgOffset(data []byte) uint64 {
+	const gM = 0x30 // g.m
+	var (
+		m     x86asm.Reg // holds g.m
+		found []int64    // the fields of m that AX is compared with
+		done  bool
+	)
+	if err := walkX86Instructions(data, func(_ int, in x86asm.Inst) {
+		if done = done || in.Op == x86asm.CALL; done {
+			return
+		}
+		mem, ok := in.Args[1].(x86asm.Mem)
+		if !ok || mem.Index != 0 || mem.Segment != 0 {
+			return
+		}
+		switch dst, _ := in.Args[0].(x86asm.Reg); {
+		case in.Op == x86asm.MOV && mem.Base == x86asm.RAX && mem.Disp == gM && m == 0:
+			m = dst
+		case in.Op == x86asm.CMP && dst == x86asm.RAX && m != 0 && mem.Base == m:
+			found = append(found, mem.Disp)
+		}
+	}); err != nil || len(found) != 2 {
+		return 0
+	}
+	return uint64(found[1])
 }

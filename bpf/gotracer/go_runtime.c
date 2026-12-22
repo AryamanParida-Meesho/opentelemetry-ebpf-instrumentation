@@ -718,6 +718,22 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1, struct pt_regs *, ctx) {
     return 0;
 }
 
+// Records that creator started new_goroutine, and which request that makes it work for.
+static __always_inline void on_goroutine_created(const u32 pid, u64 creator, void *new_goroutine) {
+    const go_addr_key_t g_key = {.addr = (u64)new_goroutine, .pid = pid};
+    goroutine_metadata metadata = {
+        .timestamp = bpf_ktime_get_ns(),
+        .parent = {.addr = creator, .pid = pid},
+    };
+
+    bpf_dbg_printk("goroutine_addr=%lx, parent_goroutine=%lx", new_goroutine, creator);
+    inherit_request(&metadata);
+
+    if (bpf_map_update_elem(&ongoing_goroutines, &g_key, &metadata, BPF_ANY)) {
+        bpf_dbg_printk("can't update active goroutine");
+    }
+}
+
 // new_goroutine is newproc1's result: AX at its RET, BX at the runqput call in runtime.newproc.func1
 static __always_inline int on_newproc1_returns(struct pt_regs *ctx, void *new_goroutine) {
     bpf_dbg_printk("=== uprobe/runtime_newproc1_return ===");
@@ -729,8 +745,7 @@ static __always_inline int on_newproc1_returns(struct pt_regs *ctx, void *new_go
     bpf_dbg_printk("creator_goroutine_addr=%lx", creator_goroutine_addr);
 
     // The result of newproc1 is the new goroutine
-    void *goroutine_addr = new_goroutine;
-    go_addr_key_t g_key = {.addr = (u64)goroutine_addr, .pid = pid};
+    go_addr_key_t g_key = {.addr = (u64)new_goroutine, .pid = pid};
 
     // Lookup the newproc1 invocation metadata
     new_func_invocation_t *invocation = bpf_map_lookup_elem(&newproc1, &c_key);
@@ -740,23 +755,7 @@ static __always_inline int on_newproc1_returns(struct pt_regs *ctx, void *new_go
     }
 
     // The parent goroutine is the second argument of newproc1
-    void *parent_goroutine = (void *)invocation->parent;
-    bpf_dbg_printk("parent_goroutine=%lx", parent_goroutine);
-
-    bpf_dbg_printk("goroutine_addr=%lx", goroutine_addr);
-
-    go_addr_key_t p_key = {.addr = (u64)parent_goroutine, .pid = pid};
-
-    goroutine_metadata metadata = {
-        .timestamp = bpf_ktime_get_ns(),
-        .parent = p_key,
-    };
-
-    inherit_request(&metadata);
-
-    if (bpf_map_update_elem(&ongoing_goroutines, &g_key, &metadata, BPF_ANY)) {
-        bpf_dbg_printk("can't update active goroutine");
-    }
+    on_goroutine_created(pid, invocation->parent, new_goroutine);
 
 done:
     // Delete any stale info on go_trace_map
@@ -774,6 +773,24 @@ int GUARDED_PROG(obi_uprobe_runtime_newproc1_return, struct pt_regs *, ctx) {
 SEC("uprobe/runtime_newproc1_return_bx")
 int GUARDED_PROG(obi_uprobe_runtime_newproc1_return_bx, struct pt_regs *, ctx) {
     return on_newproc1_returns(ctx, (void *)GO_PARAM2(ctx));
+}
+
+// The call runqput(pp, newg, next) in runtime.newproc.func1, for builds where newproc1 is part of that function.
+// It runs on the scheduler's stack of the thread whose goroutine ran the go statement.
+SEC("uprobe/runtime_newproc_merged")
+int GUARDED_PROG(obi_uprobe_runtime_newproc_merged, struct pt_regs *, ctx) {
+    bpf_dbg_printk("=== uprobe/runtime_newproc_merged ===");
+    void *new_goroutine = (void *)GO_PARAM2(ctx);
+    const u32 pid = pid_from_pid_tgid(bpf_get_current_pid_tgid());
+    const u64 curg_pos = go_offset_of(get_offsets_table(), (go_offset){.v = _runtime_m_curg_pos});
+
+    on_goroutine_created(
+        pid, goroutine_on_thread((u64)GOROUTINE_PTR(ctx), curg_pos), new_goroutine);
+
+    const go_addr_key_t g_key = {.addr = (u64)new_goroutine, .pid = pid};
+    bpf_map_delete_elem(&go_trace_map, &g_key);
+
+    return 0;
 }
 
 static __always_inline bool valid_tp_info(const tp_info_t *tp) {
@@ -1276,9 +1293,6 @@ enum gstatus {
 //  uint64                     procid;               /*    64     8 */
 //  ...
 // }
-enum offsets : u8 {
-    k_g_m_off = 0x30,
-};
 
 SEC("uprobe/runtime.goexit1")
 int GUARDED_PROG(obi_uprobe_runtime_goexit1, struct pt_regs *, ctx) {

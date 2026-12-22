@@ -698,6 +698,21 @@ int GUARDED_PROG(obi_uprobe_ClientConn_NewStream, struct pt_regs *, ctx) {
     return 0;
 }
 
+// newClientStream(ctx, desc, cc, method, opts...), which both functions above start their stream with
+SEC("uprobe/grpc_newClientStream")
+int GUARDED_PROG(obi_uprobe_grpc_newClientStream, struct pt_regs *, ctx) {
+    bpf_dbg_printk("=== uprobe/grpc_newClientStream ===");
+
+    clientConnStart(GOROUTINE_PTR(ctx),
+                    GO_PARAM4(ctx),
+                    GO_PARAM2(ctx),
+                    GO_PARAM5(ctx),
+                    GO_PARAM6(ctx),
+                    go_obi_ctx__stack_off(ctx));
+
+    return 0;
+}
+
 static __always_inline void cleanup_grpc_pending_ref(const go_addr_key_t *request_key) {
     bpf_map_delete_elem(&grpc_pending_header_by_request, request_key);
 }
@@ -1036,18 +1051,9 @@ int GUARDED_PROG(obi_uprobe_transport_http2Client_NewStream_Returns, struct pt_r
 
 #define MAX_W_PTR_OFFSET 65535
 
-SEC("uprobe/grpcFramerWriteHeaders")
-int GUARDED_PROG(obi_uprobe_grpcFramerWriteHeaders, struct pt_regs *, ctx) {
-    if (!g_bpf_header_propagation) {
-        return 0;
-    }
-
-    bpf_dbg_printk("=== uprobe/grpcFramerWriteHeaders ===");
-
+static __always_inline int
+on_grpcFramerWriteHeaders(struct pt_regs *ctx, off_table_t *ot, const u64 stream_id) {
     void *framer = GO_PARAM1(ctx);
-    off_table_t *ot = get_offsets_table();
-
-    const u64 stream_id = golang_stream_id(ctx);
 
     if (!framer || stream_id == 0) {
         return 0;
@@ -1181,6 +1187,28 @@ int GUARDED_PROG(obi_uprobe_grpcFramerWriteHeaders, struct pt_regs *, ctx) {
 done:
     bpf_map_delete_elem(&ongoing_streams, &key);
     return 0;
+}
+
+SEC("uprobe/grpcFramerWriteHeaders")
+int GUARDED_PROG(obi_uprobe_grpcFramerWriteHeaders, struct pt_regs *, ctx) {
+    if (!g_bpf_header_propagation) {
+        return 0;
+    }
+
+    bpf_dbg_printk("=== uprobe/grpcFramerWriteHeaders ===");
+
+    return on_grpcFramerWriteHeaders(ctx, get_offsets_table(), golang_stream_id(ctx));
+}
+
+// A call to endWrite(framer) made by a copy of WriteHeaders in the writer of a connection
+SEC("uprobe/grpcFramerWriteHeaders_merged")
+int GUARDED_PROG(obi_uprobe_grpcFramerWriteHeaders_merged, struct pt_regs *, ctx) {
+    if (!g_bpf_header_propagation) {
+        return 0;
+    }
+
+    off_table_t *ot = get_offsets_table();
+    return on_grpcFramerWriteHeaders(ctx, ot, framer_headers_stream_id(ot, GO_PARAM1(ctx)));
 }
 
 static __always_inline int on_grpcFramerWriteContinuation(struct pt_regs *ctx) {

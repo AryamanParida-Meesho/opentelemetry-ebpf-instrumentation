@@ -99,3 +99,9 @@ func FindEmulatedStartOffset(_ uint64, _ []byte) uint64 { return 0 }
 
 // FindCallSiteReturns is amd64 only: arm64 uprobes have no single-step cost to avoid this way.
 func FindCallSiteReturns(_ uint64, _ []byte, _ uint64) []CallSite { return nil }
+
+// FindDirectCalls is amd64 only.
+func FindDirectCalls(_ string, _ uint64, _ []byte, _ uint64) []DirectCall { return nil }
+
+// FindMCurgOffset is amd64 only.
+func FindMCurgOffset(_ []byte) uint64 { return 0 }

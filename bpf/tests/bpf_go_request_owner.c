@@ -46,6 +46,13 @@ struct mm_struct {
 
 #define GO_PARAM2(x) ((void *)(x)->bx)
 
+static long test_read_user(void *dst, u32 size, const void *src) {
+    memcpy(dst, src, size);
+    return 0;
+}
+
+#define bpf_probe_read_user test_read_user
+
 #include <gotracer/go_common.h>
 
 static void expect(bool got, bool want, const char *message) {
@@ -163,6 +170,23 @@ static void request_has_ended(void) {
     expect(owner(11) == 0, true, "work outliving its request joins none");
 }
 
+// A thread as the scheduler sees it: m.g0 and g.m point at each other, m.curg is the goroutine it runs.
+static void goroutine_of_a_thread(void) {
+    enum { k_curg_pos = 0xc0 };
+    static u64 g0[8], g[8], other[8], m[32];
+    m[0] = (u64)g0;
+    m[k_curg_pos / 8] = (u64)g;
+    m[k_curg_pos / 8 + 1] = (u64)other;
+    g0[k_g_m_off / 8] = g[k_g_m_off / 8] = (u64)m;
+
+    expect(goroutine_on_thread((u64)g0, k_curg_pos) == (u64)g, true, "the goroutine the thread runs");
+    expect(goroutine_on_thread((u64)g0, 0) == 0, true, "none without the offset of curg");
+    expect(goroutine_on_thread((u64)g0, k_curg_pos + 8) == 0, true, "none at another field's offset");
+    expect(goroutine_on_thread((u64)g, k_curg_pos) == 0, true, "none off the scheduler stack");
+    m[k_curg_pos / 8] = 0;
+    expect(goroutine_on_thread((u64)g0, k_curg_pos) == 0, true, "none when the thread runs no goroutine");
+}
+
 int main(void) {
     bpf_map_lookup_elem_hook = lookup;
     nested_at_any_depth();
@@ -170,6 +194,7 @@ int main(void) {
     later_request_on_the_same_goroutine();
     no_request();
     request_has_ended();
+    goroutine_of_a_thread();
 
     printf("OK: %s\n", __FILE__);
     return 0;

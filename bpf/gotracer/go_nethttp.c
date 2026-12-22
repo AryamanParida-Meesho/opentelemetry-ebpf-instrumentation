@@ -1220,6 +1220,8 @@ typedef struct write_subset_invocation {
     u64 req_goaddr; // request (parent) goroutine, key into ongoing_client_connections
     tp_info_t tp;
     s64 entry_n; // io.Writer write offset at entry (start of this header block)
+    bool before_headers; // the request line is still being written
+    u8 _pad[7];
 } write_subset_invocation_t;
 
 struct {
@@ -1229,8 +1231,8 @@ struct {
     __uint(max_entries, MAX_CONCURRENT_REQUESTS);
 } ongoing_write_subsets SEC(".maps");
 
-SEC("uprobe/header_writeSubset")
-int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
+static __always_inline int
+on_writeSubset(struct pt_regs *ctx, void *header_addr, void *io_writer_addr, bool before_headers) {
     void *goroutine_addr = GOROUTINE_PTR(ctx);
 
     go_addr_key_t gw_key = {};
@@ -1241,9 +1243,6 @@ int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
     }
 
     bpf_dbg_printk("=== uprobe/header_writeSubset ===");
-
-    void *header_addr = GO_PARAM1(ctx);
-    void *io_writer_addr = GO_PARAM3(ctx);
 
     bpf_dbg_printk("goroutine_addr=%lx, header_addr=%llx", goroutine_addr, header_addr);
 
@@ -1299,11 +1298,53 @@ int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
         .req_goaddr = parent_goaddr,
         .tp = func_inv->tp,
         .entry_n = entry_n,
+        .before_headers = before_headers,
     };
     bpf_map_update_elem(&ongoing_write_subsets, &gw_key, &inv, BPF_ANY);
 
 done:
     bpf_map_delete_elem(&header_req_map, &header_key);
+    return 0;
+}
+
+SEC("uprobe/header_writeSubset")
+int GUARDED_PROG(obi_uprobe_writeSubset, struct pt_regs *, ctx) {
+    return on_writeSubset(ctx, GO_PARAM1(ctx), GO_PARAM3(ctx), false);
+}
+
+// The three programs below cover a (*Request).write that holds a copy of writeSubset. This one runs at a call to
+// write(w, ...), the only place that has the writer in a register.
+SEC("uprobe/request_write_merged")
+int GUARDED_PROG(obi_uprobe_requestWrite_merged, struct pt_regs *, ctx) {
+    client_request_layout_t layout;
+    http_client_request_layout(&layout);
+    void *req = GO_PARAM1(ctx);
+    void *header_addr = 0;
+    if (!req || bpf_probe_read_user(&header_addr, sizeof(header_addr), req + layout.header) != 0) {
+        return 0;
+    }
+    return on_writeSubset(ctx, header_addr, GO_PARAM3(ctx), true);
+}
+
+// The call to sortedKeyValues: the header block starts here. The call to sync.(*Pool).Put that ends it runs
+// obi_uprobe_writeSubset_returns.
+SEC("uprobe/header_writeSubset_merged")
+int GUARDED_PROG(obi_uprobe_writeSubset_merged, struct pt_regs *, ctx) {
+    go_addr_key_t gw_key = {};
+    go_addr_key_from_id(&gw_key, GOROUTINE_PTR(ctx));
+    write_subset_invocation_t *inv = bpf_map_lookup_elem(&ongoing_write_subsets, &gw_key);
+    if (!inv) {
+        return 0;
+    }
+    const u64 n_pos = go_offset_of(get_offsets_table(), (go_offset){.v = _io_writer_n_pos});
+    s64 entry_n = 0;
+    if (bpf_probe_read_user(&entry_n, sizeof(entry_n), (void *)(inv->io_writer_addr + n_pos)) !=
+        0) {
+        bpf_map_delete_elem(&ongoing_write_subsets, &gw_key);
+        return 0;
+    }
+    inv->entry_n = entry_n;
+    inv->before_headers = false;
     return 0;
 }
 
@@ -1366,7 +1407,7 @@ static __always_inline int on_writeSubset_returns(struct pt_regs *ctx,
     go_addr_key_from_id(&gw_key, goroutine_addr);
 
     write_subset_invocation_t *inv = bpf_map_lookup_elem(&ongoing_write_subsets, &gw_key);
-    if (!inv) {
+    if (!inv || inv->before_headers) {
         return 0;
     }
 
@@ -2073,6 +2114,21 @@ int GUARDED_PROG(obi_uprobe_golang_http2FramerWriteHeaders, struct pt_regs *, ct
     return 0;
 }
 
+// A call to endWrite(framer) made by a copy of WriteHeaders in the client
+SEC("uprobe/http2FramerWriteHeaders_merged")
+int GUARDED_PROG(obi_uprobe_http2FramerWriteHeaders_merged, struct pt_regs *, ctx) {
+    if (!g_bpf_header_propagation || g_go_h2_write_fail_step) {
+        return 0;
+    }
+
+    off_table_t *ot = get_offsets_table();
+    const u32 stream_id = framer_headers_stream_id(ot, GO_PARAM1(ctx));
+    if (stream_id != 0) {
+        on_http2FramerWriteHeaders(ctx, ot, stream_id);
+    }
+    return 0;
+}
+
 SEC("uprobe/net_http2FramerWriteHeaders")
 int GUARDED_PROG(obi_uprobe_net_http2FramerWriteHeaders, struct pt_regs *, ctx) {
     if (!g_bpf_header_propagation || g_go_h2_write_fail_step) {
@@ -2119,12 +2175,6 @@ make_http2_traceparent_field(unsigned char field[k_h2_tp_hpack_huffman_size], co
     __builtin_memcpy(field + 2, tp_encoded, sizeof(tp_encoded));
     field[2 + sizeof(tp_encoded)] = TP_MAX_VAL_LENGTH;
     make_tp_string(field + 3 + sizeof(tp_encoded), tp);
-}
-
-static __always_inline u32
-http2_frame_stream_id(const unsigned char header[k_h2_frame_header_len]) {
-    return ((u32)(header[5] & 0x7f) << 24) | ((u32)header[6] << 16) | ((u32)header[7] << 8) |
-           header[8];
 }
 
 enum : u32 {
