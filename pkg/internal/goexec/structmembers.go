@@ -1075,6 +1075,10 @@ func prefetchedOffsetsFor(elfFile *elf.File, fieldOffsets FieldOffsets, in *insp
 				continue
 			}
 
+			if renamedStruct(offs, strName, fieldName, constantName, version) {
+				continue
+			}
+
 			// look the version of the required field in the offsets.json memory copy
 			offset, ok := offs.Find(strName, fieldName, version)
 			if constantName == RuntimeGCControllerHeapGoalPos {
@@ -1097,6 +1101,44 @@ func prefetchedOffsetsFor(elfFile *elf.File, fieldOffsets FieldOffsets, in *insp
 		offs, fieldOffsets, cleanLibVersion(version, ok, "go", log), log,
 	)
 	return fieldOffsets, nil
+}
+
+// renamedStruct reports whether a library knows a struct under another name at a version: the
+// database ends before that version, and the versions of another struct of the library with the same
+// offset constant have begun. net/http.http2ClientConn is net/http/internal/http2.ClientConn since
+// Go 1.27, for example, and the last layout under the old name says nothing about the new one.
+func renamedStruct(offs *offsets.Track, strName, fieldName string, constant GoOffset, libVersion string) bool {
+	target, err := version.NewVersion(libVersion)
+	if err != nil {
+		return false
+	}
+	field, ok := offs.Data[strName][fieldName]
+	if !ok {
+		return false
+	}
+	newest, err := version.NewVersion(field.Versions.Newest)
+	if err != nil || !target.GreaterThan(newest) {
+		return false
+	}
+	for otherName, other := range structMembers {
+		if otherName == strName || other.lib != structMembers[strName].lib {
+			continue
+		}
+		for otherField, otherConstant := range other.fields {
+			if otherConstant != constant {
+				continue
+			}
+			successor, ok := offs.Data[otherName][otherField]
+			if !ok {
+				continue
+			}
+			oldest, err := version.NewVersion(successor.Versions.Oldest)
+			if err == nil && oldest.GreaterThan(newest) && !target.LessThan(oldest) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func prefetchedGoRuntimeGCGoalOffset(offs *offsets.Track, goVersion string) (uint64, bool) {
