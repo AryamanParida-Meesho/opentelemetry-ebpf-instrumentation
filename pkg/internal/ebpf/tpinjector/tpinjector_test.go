@@ -16,6 +16,7 @@ import (
 
 	"go.opentelemetry.io/obi/pkg/appolly/services"
 	"go.opentelemetry.io/obi/pkg/config"
+	ebpfcommon "go.opentelemetry.io/obi/pkg/ebpf/common"
 	"go.opentelemetry.io/obi/pkg/obi"
 )
 
@@ -213,4 +214,19 @@ func TestAddCloserAfterDetachClosesImmediately(t *testing.T) {
 
 	assert.Equal(t, []string{"late"}, closed)
 	assert.Empty(t, tr.closers)
+}
+
+// The injector picks the request whose trace id goes on the wire, with the same lookup as the other tracers.
+func TestInjectorFollowsGoroutinesUnderKprobeSpans(t *testing.T) {
+	before := ebpfcommon.GoKprobeSpans
+	t.Cleanup(func() { ebpfcommon.GoKprobeSpans = before })
+
+	spec, err := LoadBpf()
+	require.NoError(t, err)
+	require.Contains(t, spec.Variables, "g_go_kprobe_goroutines", "the injector's programs read the setting")
+
+	for _, enabled := range []bool{true, false} {
+		ebpfcommon.GoKprobeSpans = enabled
+		assert.Equal(t, enabled, New(&obi.Config{}, nil).constants()["g_go_kprobe_goroutines"])
+	}
 }

@@ -557,7 +557,7 @@ func (p *Tracer) constants(eventsRingBufSize uint32) map[string]any {
 	m["postgres_max_captured_bytes"] = p.cfg.BufferSizes.Postgres
 	m["max_transaction_time"] = uint64(p.cfg.MaxTransactionTime.Nanoseconds())
 	// test option: the kernel probes make the Go process's spans, the uprobes that end requests are off
-	m["g_go_kprobe_goroutines"] = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
+	m["g_go_kprobe_goroutines"] = ebpfcommon.GoKprobeSpans
 	// pid_samplers is keyed by the pid OBI's /proc numbers a process with
 	maps.Copy(m, ebpfcommon.PIDFilterConstants())
 

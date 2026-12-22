@@ -321,6 +321,7 @@ func (p *Tracer) constants() map[string]any {
 		"inject_flags":             flags,
 		"enroll_instrumented_only": p.enrollInstrumentedOnly,
 		"g_bpf_debug":              p.cfg.EBPF.BpfDebug,
+		"g_go_kprobe_goroutines":   ebpfcommon.GoKprobeSpans,
 	}
 	maps.Copy(m, ebpfcommon.PIDFilterConstants())
 

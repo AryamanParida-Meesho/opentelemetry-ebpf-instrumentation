@@ -448,7 +448,7 @@ func (ta *traceAttacher) getTracer(ctx context.Context, ie *ebpf.Instrumentable)
 // goKprobeSpans (test option OTEL_EBPF_GO_KPROBE_SPANS=true): a Go process traced by the Go tracer is also
 // traced by the kernel probes, which then make its spans and counts as for any other process; the Go
 // uprobes are left to carry the trace id (pair with OTEL_EBPF_GO_PROBES_SKIP / _NO_END so they make none).
-var goKprobeSpans = os.Getenv("OTEL_EBPF_GO_KPROBE_SPANS") == "true"
+var goKprobeSpans = ebpfcommon.GoKprobeSpans
 
 func (ta *traceAttacher) alsoKprobes(ctx context.Context, ie *ebpf.Instrumentable) {
 	if ta.reusableTracer != nil {
