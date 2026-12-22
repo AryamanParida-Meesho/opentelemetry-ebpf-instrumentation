@@ -13,7 +13,7 @@ import (
 )
 
 // goFuncTakesJobs is k_go_func_takes_jobs.
-const goFuncTakesJobs = 0x80
+const goFuncTakesJobs uint16 = 0x8000
 
 // goroutineFuncs keeps the go_goroutine_funcs map: what the functions do that the executables of this node start
 // goroutines with.

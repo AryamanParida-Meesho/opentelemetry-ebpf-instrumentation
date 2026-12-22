@@ -73,6 +73,62 @@ func fanOut(ctx context.Context, n int) error {
 	return nil
 }
 
+// work that waits for one result: rarely run code before the wait is placed after it and jumps back over it
+func generate(id int, results map[string]chan error) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				count("panic")
+			}
+		}()
+		if id > 1000 {
+			count(kind(id))
+			panic("too many")
+		}
+		if err := call(id); err != nil {
+			count("first failed")
+			if id == 7 {
+				return
+			}
+		}
+		count(kind(id))
+		if done, ok := results["feed"]; ok {
+			if err := <-done; err != nil {
+				count("feed failed")
+			} else {
+				count("feed")
+			}
+		}
+	}()
+}
+
+// a switch over many values jumps through a table
+func kind(id int) string {
+	switch id {
+	case 0:
+		return "zero"
+	case 1:
+		return "one"
+	case 2:
+		return "two"
+	case 3:
+		return "three"
+	case 4:
+		return "four"
+	case 5:
+		return "five"
+	case 6:
+		return "six"
+	case 7:
+		return "seven"
+	case 8:
+		return "eight"
+	case 9:
+		return "nine"
+	}
+	return "many"
+}
+
 // a method started directly, and one that loops over what it already has
 type sender struct{ items []int }
 
@@ -111,6 +167,28 @@ func safely(f func()) {
 
 //go:noinline
 func startSafely(n int) { go safely(func() { _ = call(n) }) }
+
+// a func value among many captured ones
+//go:noinline
+func runAll(ctx context.Context, items []int, run func(context.Context, int) error) []error {
+	errs, names := make([]error, len(items)), make([]string, len(items))
+	var wg sync.WaitGroup
+	for i, item := range items {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					errs[i] = fmt.Errorf("%v", r)
+				}
+			}()
+			errs[i], names[i] = run(ctx, item), kind(item)
+		}()
+	}
+	wg.Wait()
+	count(names[0])
+	return errs
+}
 
 // fixed workers of a channel
 //go:noinline
@@ -214,9 +292,11 @@ func main() {
 	p := &pool{idle: make(chan chan job, 1), stop: make(chan struct{})}
 	g := &group{}
 	background(len(os.Args))
+	generate(len(os.Args), map[string]chan error{"feed": make(chan error, 1)})
 	sendAll(&sender{items: make([]int, len(os.Args))})
 	grouped(g, len(os.Args))
 	startSafely(len(os.Args))
+	runAll(context.Background(), make([]int, len(os.Args)), func(_ context.Context, i int) error { return call(i) })
 	startWorkers(jobs)
 	p.submit(job{func() { count("a") }})
 	p.submitListed(job{func() { count("b") }})
@@ -266,14 +346,16 @@ func TestGoroutineFuncs(t *testing.T) {
 			for _, want := range []struct {
 				name      string
 				takesJobs bool
-				given     uint8
+				given     uint16
 			}{
 				{"main.background.func1", false, 0},
+				{"main.generate.func1", false, 0},
 				{"main.sendAll.gowrap1", false, 0},
 				{"main.(*group).Go.func1", false, 0b10},
 				{"main.grouped.func1", false, 0},
 				{"main.startSafely.gowrap1", false, 0b1},
 				{"main.startSafely.func1", false, 0},
+				{"main.runAll.func1", false, 1 << 8},
 				{"main.startWorkers.func1", true, 0},
 				{"main.(*pool).submit.gowrap1", true, 0},
 				{"main.(*pool).submitListed.func1", true, 0},
@@ -290,5 +372,19 @@ func TestGoroutineFuncs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCyclicComponents(t *testing.T) {
+	// 0 -> 1 -> 2 -> 3, 2 -> 1 is a loop, 4 is placed last and jumps back to 3, 5 repeats itself, 6 and 7 nest in 8
+	next := [][]int{{1, 4}, {2}, {1, 3}, {}, {3}, {5}, {7}, {6, 8}, {6}}
+	got := cyclicComponents(next)
+	assert.Equal(t, got[1], got[2])
+	assert.Equal(t, got[6], got[7])
+	assert.Equal(t, got[7], got[8])
+	assert.NotEqual(t, got[1], got[6])
+	assert.GreaterOrEqual(t, got[5], 0)
+	for _, once := range []int{0, 3, 4} {
+		assert.Equal(t, -1, got[once])
 	}
 }

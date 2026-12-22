@@ -724,8 +724,8 @@ enum {
     k_g_sched_ctxt_pos = 80,
 
     // userspace reads what a function does from the executable (goexec.GoroutineFunc)
-    k_go_func_takes_jobs = 0x80,
-    k_go_func_given_slots = 6,
+    k_go_func_takes_jobs = 0x8000,
+    k_go_func_given_slots = 12,
     k_go_func_max_nested = 4,
 };
 
@@ -739,7 +739,7 @@ typedef struct go_goroutine_func_key {
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, go_goroutine_func_key_t);
-    __type(value, u8);
+    __type(value, u16);
     __uint(max_entries, 65536);
     __uint(map_flags, BPF_F_NO_PREALLOC);
 } go_goroutine_funcs SEC(".maps");
@@ -755,7 +755,7 @@ static __always_inline bool goroutine_has_one_job(const void *new_goroutine) {
         return false;
     }
 
-    const u8 *start = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
+    const u16 *start = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
     if (!start || *start & k_go_func_takes_jobs) {
         return false;
     }
@@ -773,13 +773,19 @@ static __always_inline bool goroutine_has_one_job(const void *new_goroutine) {
         if (i >= known) {
             return true;
         }
-        u64 words[1 + k_go_func_given_slots] = {};
-        if (bpf_probe_read_user(words, sizeof(words), (const void *)closures[i])) {
+        const void *closure = (const void *)closures[i];
+        if (bpf_probe_read_user(&key.entry, sizeof(key.entry), closure)) {
             return false;
         }
-        key.entry = words[0];
-        const u8 *func = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
+        const u16 *func = bpf_map_lookup_elem(&go_goroutine_funcs, &key);
         if (!func || *func & k_go_func_takes_jobs) {
+            return false;
+        }
+        if (!*func) {
+            continue;
+        }
+        u64 captured[k_go_func_given_slots] = {};
+        if (bpf_probe_read_user(captured, sizeof(captured), closure + sizeof(key.entry))) {
             return false;
         }
         for (u32 slot = 0; slot < k_go_func_given_slots; slot++) {
@@ -789,7 +795,7 @@ static __always_inline bool goroutine_has_one_job(const void *new_goroutine) {
             if (known >= k_go_func_max_nested) {
                 return false;
             }
-            closures[known & (k_go_func_max_nested - 1)] = words[1 + slot];
+            closures[known & (k_go_func_max_nested - 1)] = captured[slot];
             known++;
         }
     }

@@ -11,5 +11,5 @@ type GoroutineFunc struct {
 	TakesJobs bool
 	// Given has a bit for each word of the function's closure, starting after its code address, that holds a func
 	// value the function calls.
-	Given uint8
+	Given uint16
 }

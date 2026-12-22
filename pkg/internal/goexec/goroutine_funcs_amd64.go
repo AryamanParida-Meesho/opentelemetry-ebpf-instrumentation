@@ -52,7 +52,7 @@ const newprocFunc = "runtime.newproc"
 const jobLoopDepth = 4
 
 // maxGivenSlots is how many words of a closure can be named in a GoroutineFunc.
-const maxGivenSlots = 6
+const maxGivenSlots = 12
 
 type funcCall struct {
 	index  int
@@ -65,8 +65,8 @@ type funcCall struct {
 
 type funcShape struct {
 	calls []funcCall
-	loops [][2]int // first and last instruction offset of every backward jump
-	// opaque is set when the code cannot be followed: undecodable, or it jumps through a register
+	loops [][]funcCall // the calls made in each loop
+	// opaque is set when the code cannot be followed: undecodable, or it jumps through a register to unknown code
 	opaque bool
 }
 
@@ -222,17 +222,14 @@ func (g *goroutineScan) takesJobs(fi, depth int) bool {
 }
 
 func (g *goroutineScan) hasJobLoop(shape *funcShape) bool {
-	return slices.ContainsFunc(shape.loops, func(loop [2]int) bool { return g.loopTakesJobs(shape, loop) })
+	return slices.ContainsFunc(shape.loops, g.loopTakesJobs)
 }
 
 // loopTakesJobs recognizes a loop that waits for another goroutine and then calls something, and one that takes a
 // lock and then calls a func or interface value. What the functions called in the loop do themselves counts too.
-func (g *goroutineScan) loopTakesJobs(shape *funcShape, loop [2]int) bool {
+func (g *goroutineScan) loopTakesJobs(loop []funcCall) bool {
 	var does callKind
-	for _, c := range shape.calls {
-		if c.index < loop[0] || c.index > loop[1] {
-			continue
-		}
+	for _, c := range loop {
 		does |= c.kind
 		if c.kind == callOwn {
 			for _, inner := range g.shape(c.callee).calls {
@@ -299,27 +296,108 @@ func (g *goroutineScan) readShape(f *gosym.Func, entry map[x86asm.Reg]given) *fu
 	}
 	shape := &funcShape{}
 	values := givenValues{regs: maps.Clone(entry), slots: map[int64]given{}}
+	size := int64(f.End - f.Entry)
+	var flow codeFlow
+	var tables jumpTables
 	err := walkX86Instructions(g.text[f.Entry-g.prog.Vaddr:f.End-g.prog.Vaddr], func(index int, in x86asm.Inst) {
+		next := index + in.Len
 		rel, direct := in.Args[0].(x86asm.Rel)
-		target := int64(index) + int64(in.Len) + int64(rel)
+		target := int64(next) + int64(rel)
 		switch {
 		case in.Op == x86asm.CALL && direct:
-			shape.addDirectCall(g, index, uint64(int64(f.Entry)+target), &values)
+			va := uint64(int64(f.Entry) + target)
+			shape.addDirectCall(g, index, va, &values)
+			if g.neverReturns(va) {
+				flow.add(next, false)
+			}
 		case in.Op == x86asm.CALL:
 			kind, slot := values.call(in)
 			shape.calls = append(shape.calls, funcCall{index: index, kind: kind, slot: slot})
-		case direct && target > 0 && target <= int64(index):
+		case direct && (target < 0 || target >= size):
+			shape.addDirectCall(g, index, uint64(int64(f.Entry)+target), &values) // it ends with a call of another
+			flow.add(next, in.Op != x86asm.JMP)
+		case direct && target == 0:
 			// a jump to the very start repeats the function after growing its stack
-			shape.loops = append(shape.loops, [2]int{int(target), index})
-		case in.Op == x86asm.JMP && !direct:
-			shape.opaque = true
+			flow.add(next, in.Op != x86asm.JMP)
+		case direct:
+			flow.add(next, in.Op != x86asm.JMP, int(target))
+		case in.Op == x86asm.JMP:
+			targets := tables.targets(g, f, in)
+			shape.opaque = shape.opaque || len(targets) == 0
+			flow.add(next, false, targets...)
+		case in.Op == x86asm.RET || in.Op == x86asm.UD2:
+			flow.add(next, false)
 		}
+		tables.step(f, index, in)
 		values.step(in)
 	})
 	if err != nil {
 		shape.opaque = true
 	}
+	loopAt := flow.loops()
+	inLoop := map[int][]funcCall{}
+	for _, c := range shape.calls {
+		if loop := loopAt(c.index); loop >= 0 {
+			inLoop[loop] = append(inLoop[loop], c)
+		}
+	}
+	shape.loops = slices.Collect(maps.Values(inLoop))
 	return shape
+}
+
+// neverReturns reports whether va is one of the runtime's functions that end the goroutine or the program: the
+// compiler puts unrelated code after a call of one.
+func (g *goroutineScan) neverReturns(va uint64) bool {
+	fi := g.funcAt(va)
+	if fi < 0 {
+		return false
+	}
+	name, ok := strings.CutPrefix(g.funcs[fi].Name, "runtime.")
+	return ok && (strings.HasPrefix(name, "panic") || strings.HasPrefix(name, "goPanic") ||
+		name == "gopanic" || name == "throw" || name == "fatal" || name == "block" || name == "Goexit")
+}
+
+// jumpTables follows the address of the table a switch statement jumps through: it is loaded right before.
+type jumpTables struct {
+	reg  x86asm.Reg
+	addr uint64
+}
+
+func (t *jumpTables) step(f *gosym.Func, index int, in x86asm.Inst) {
+	dst, ok := in.Args[0].(x86asm.Reg)
+	if !ok {
+		return
+	}
+	if mem, isMem := in.Args[1].(x86asm.Mem); in.Op == x86asm.LEA && isMem && mem.Base == x86asm.RIP {
+		t.reg, t.addr = dst, uint64(int64(f.Entry)+int64(index+in.Len)+mem.Disp)
+	} else if dst == t.reg && in.Op != x86asm.CMP && in.Op != x86asm.TEST {
+		t.reg = 0
+	}
+}
+
+// maxJumpTable is more entries than any switch statement's table has.
+const maxJumpTable = 4096
+
+// targets returns the offsets in f that in may jump to, none when its table is not known. A table may be followed by
+// the next one of the same function: the entries of both are taken.
+func (t *jumpTables) targets(g *goroutineScan, f *gosym.Func, in x86asm.Inst) []int {
+	mem, ok := in.Args[0].(x86asm.Mem)
+	if !ok || t.reg == 0 || mem.Base != t.reg || mem.Index == 0 || mem.Scale != 8 || mem.Disp != 0 {
+		return nil
+	}
+	var targets []int
+	for i := range uint64(maxJumpTable) {
+		data, err := readVirtualMemoryWithPermissions(g.elf, t.addr+8*i, 8, elf.PF_R, elf.PF_W)
+		if err != nil || len(data) != 8 {
+			break
+		}
+		va := binary.LittleEndian.Uint64(data)
+		if va < f.Entry || va >= f.End {
+			break
+		}
+		targets = append(targets, int(va-f.Entry))
+	}
+	return targets
 }
 
 func (s *funcShape) addDirectCall(g *goroutineScan, index int, va uint64, values *givenValues) {
